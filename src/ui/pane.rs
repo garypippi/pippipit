@@ -65,7 +65,8 @@ impl<'a> Flow<'a> {
     }
 
     /// Place a slot in the rows the pane has already decided to give it. Zero rows
-    /// means the pane left it out, and nothing is drawn or registered.
+    /// means the pane left it out, and nothing is drawn or registered. Lines past
+    /// `rows` are dropped, so a slot cannot push the ones below it down.
     fn place_in(&mut self, slot: &dyn Slot, rows: u16, indent: u16) {
         if rows == 0 {
             return;
@@ -94,18 +95,7 @@ impl<'a> Flow<'a> {
         if self.left() < measure.min {
             return;
         }
-        let rows = measure.preferred.min(self.left());
-        let rendered = self.render(slot, self.next_area(rows, indent));
-        self.hits.extend(rendered.hits);
-        for line in rendered.lines {
-            if indent == 0 {
-                self.lines.push(line);
-            } else {
-                let mut spans = vec![Span::raw(" ".repeat(indent as usize))];
-                spans.extend(line.spans);
-                self.lines.push(Line::from(spans));
-            }
-        }
+        self.place_in(slot, measure.preferred.min(self.left()), indent);
     }
 
     /// Draw a slot in its own block's colours.
