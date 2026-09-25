@@ -1,14 +1,32 @@
-//! Temperature sensors, from a full scan of `/sys/class/hwmon`.
+//! Temperature sensors, from a scan of `/sys/class/hwmon`.
 //!
 //! **The hwmon numbers change from boot to boot** (a complete reshuffle was observed).
 //! Paths never go into the config; everything resolves through `name` and `tempN_label`.
+//!
+//! A sysfs read looks free but is not always: depending on the driver it can send a
+//! command to the hardware or wake it from power saving, and it cannot be given a
+//! timeout. So the scan runs on a thread of its own, a chip in [`COSTLY`] is never
+//! opened unless the config opts in to it, and the thresholds are read once rather than
+//! on every tick.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::config::SensorsConfig;
+use crate::sources::provider::{
+    COALESCE_WINDOW, Coalesce, Fold, ProviderHandle, Shutdown, wait_for_commands,
+};
 
 const HWMON_DIR: &str = "/sys/class/hwmon";
+
+/// Chips left unread unless `opt_in` names them, because every read does real work in
+/// the hardware. A trailing `*` matches by prefix.
+///
+/// - `mt7921*`: wakes the Wi-Fi radio out of power saving, holds the driver-wide mutex,
+///   and can wait up to 3 s for the radio.
+/// - `iwlwifi*`: sends a command to the firmware and waits for its answer.
+pub const COSTLY: &[&str] = &["mt7921*", "iwlwifi*"];
 
 /// The order used for an automatic scan, from `SensorsConfig::group_order`.
 ///
@@ -127,60 +145,118 @@ fn builtin_label(key: &str) -> Option<&'static str> {
     })
 }
 
-/// Read all of `/sys/class/hwmon`.
+/// What sysfs says a sensor's thresholds are. `None` where the driver has no such file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SysfsThresholds {
+    crit: Option<f32>,
+    max: Option<f32>,
+}
+
+/// Scans hwmon, remembering what does not change between scans.
 ///
-/// A sensor that fails to read is skipped rather than propagated.
-/// This is a resident TUI; one unreadable sensor must not take the whole thing down.
-pub fn read_all(config: &SensorsConfig) -> std::io::Result<Vec<Reading>> {
-    let mut found = Vec::new();
+/// The thresholds are read the first time a key is seen and kept from then on, since on
+/// some drivers each read is a command to the device (nvme answers `temp1_max` with a
+/// Get Features admin command). [`Scanner::forget_thresholds`] makes the next scan
+/// read them again.
+pub struct Scanner {
+    root: PathBuf,
+    thresholds: HashMap<String, SysfsThresholds>,
+}
 
-    let mut chips: Vec<PathBuf> = std::fs::read_dir(HWMON_DIR)?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .collect();
-    // The numbering cannot be trusted, but the scan order itself should at least be stable.
-    chips.sort();
-
-    for chip in chips {
-        let Some(name) = read_trimmed(&chip.join("name")) else {
-            continue;
-        };
-        let mut inputs: Vec<PathBuf> = match std::fs::read_dir(&chip) {
-            Ok(entries) => entries
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| is_temp_input(p))
-                .collect(),
-            Err(_) => continue,
-        };
-        inputs.sort();
-
-        for input in inputs {
-            let Some(millicelsius) = read_trimmed(&input).and_then(|s| s.parse::<i64>().ok())
-            else {
-                continue;
-            };
-            let celsius = millicelsius as f32 / 1000.0;
-            let prefix = strip_suffix_path(&input, "_input");
-            let label = read_trimmed(&PathBuf::from(format!("{prefix}_label")));
-
-            let key = match &label {
-                Some(l) => format!("{name}/{l}"),
-                None => name.clone(),
-            };
-            let (warn, crit) = resolve_thresholds(config, &key, &prefix);
-
-            let label = friendly_label(config, &key, label.unwrap_or_else(|| default_label(&name)));
-            found.push(Reading {
-                group: friendly_group(config, &name),
-                label,
-                key,
-                celsius,
-                warn,
-                crit,
-            });
+impl Scanner {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            thresholds: HashMap::new(),
         }
     }
 
-    Ok(apply_config(config, found))
+    /// The real `/sys/class/hwmon`.
+    pub fn system() -> Self {
+        Self::new(HWMON_DIR)
+    }
+
+    pub fn forget_thresholds(&mut self) {
+        self.thresholds.clear();
+    }
+
+    /// Read every chip, except a costly one the config has not opted in to.
+    ///
+    /// A sensor that fails to read is skipped rather than propagated.
+    /// This is a resident TUI; one unreadable sensor must not take the whole thing down.
+    pub fn read(&mut self, config: &SensorsConfig) -> std::io::Result<Vec<Reading>> {
+        let mut found = Vec::new();
+
+        let mut chips: Vec<PathBuf> = std::fs::read_dir(&self.root)?
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        // The numbering cannot be trusted, but the scan order itself should at least be stable.
+        chips.sort();
+
+        for chip in chips {
+            let Some(name) = read_trimmed(&chip.join("name")) else {
+                continue;
+            };
+            // Before listing the chip, so that nothing in it is opened.
+            let costly = COSTLY.iter().any(|pattern| matches(pattern, &name));
+            if costly && !config.opt_in.iter().any(|pattern| matches(pattern, &name)) {
+                continue;
+            }
+            let mut inputs: Vec<PathBuf> = match std::fs::read_dir(&chip) {
+                Ok(entries) => entries
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| is_temp_input(p))
+                    .collect(),
+                Err(_) => continue,
+            };
+            inputs.sort();
+
+            for input in inputs {
+                let Some(millicelsius) = read_trimmed(&input).and_then(|s| s.parse::<i64>().ok())
+                else {
+                    continue;
+                };
+                let celsius = millicelsius as f32 / 1000.0;
+                let prefix = strip_suffix_path(&input, "_input");
+                let label = read_trimmed(&PathBuf::from(format!("{prefix}_label")));
+
+                let key = match &label {
+                    Some(l) => format!("{name}/{l}"),
+                    None => name.clone(),
+                };
+                let sysfs =
+                    *self
+                        .thresholds
+                        .entry(key.clone())
+                        .or_insert_with(|| SysfsThresholds {
+                            crit: read_millicelsius(&format!("{prefix}_crit")),
+                            max: read_millicelsius(&format!("{prefix}_max")),
+                        });
+                let (warn, crit) = resolve_thresholds(config, &key, sysfs);
+
+                let label =
+                    friendly_label(config, &key, label.unwrap_or_else(|| default_label(&name)));
+                found.push(Reading {
+                    group: friendly_group(config, &name),
+                    label,
+                    key,
+                    celsius,
+                    warn,
+                    crit,
+                });
+            }
+        }
+
+        Ok(apply_config(config, found))
+    }
+}
+
+/// Whether a chip name matches a pattern. A trailing `*` matches by prefix.
+fn matches(pattern: &str, name: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => pattern == name,
+    }
 }
 
 /// How thresholds resolve.
@@ -189,21 +265,18 @@ pub fn read_all(config: &SensorsConfig) -> std::io::Result<Vec<Reading>> {
 /// 2. sysfs `_crit` / `_max`
 /// 3. with only `_crit`, warn becomes crit * 0.85
 /// 4. the config's fallback
-fn resolve_thresholds(config: &SensorsConfig, key: &str, prefix: &str) -> (f32, f32) {
+fn resolve_thresholds(config: &SensorsConfig, key: &str, sysfs: SysfsThresholds) -> (f32, f32) {
     let entry = config.entry.iter().find(|e| e.key == key);
-
-    let sysfs_crit = read_millicelsius(&format!("{prefix}_crit"));
-    let sysfs_max = read_millicelsius(&format!("{prefix}_max"));
 
     let crit = entry
         .and_then(|e| e.crit)
-        .or(sysfs_crit)
+        .or(sysfs.crit)
         .unwrap_or(config.crit);
 
     let warn = entry
         .and_then(|e| e.warn)
-        .or(sysfs_max)
-        .or_else(|| sysfs_crit.map(|c| c * 0.85))
+        .or(sysfs.max)
+        .or_else(|| sysfs.crit.map(|c| c * 0.85))
         .unwrap_or(config.warn);
 
     (warn, crit)
@@ -279,6 +352,67 @@ fn read_millicelsius(path: &str) -> Option<f32> {
     read_trimmed(Path::new(path))
         .and_then(|s| s.parse::<i64>().ok())
         .map(|v| v as f32 / 1000.0)
+}
+
+pub enum SensorCommand {
+    /// Read now, and read the thresholds again too.
+    Refresh,
+}
+
+impl Coalesce for SensorCommand {
+    type Key = ();
+
+    fn key(&self) -> Self::Key {}
+
+    fn fold(&mut self, _next: &Self) -> Fold {
+        Fold::Merged
+    }
+}
+
+/// Reads the temperatures on their own thread, so a slow driver never stalls the event loop.
+pub struct SensorProvider {
+    pub config: SensorsConfig,
+    pub tick: Duration,
+    pub scanner: Scanner,
+}
+
+impl SensorProvider {
+    /// The thread is detached rather than joined on drop: a sysfs read cannot be timed
+    /// out, and one that hangs in a driver would otherwise hold up quitting for as long
+    /// as it hangs. A read that hangs while running only delays the next sample; the
+    /// store keeps showing the last one.
+    pub fn spawn(
+        self,
+        samples: calloop::channel::Sender<Result<Vec<Reading>, String>>,
+    ) -> Result<ProviderHandle<SensorCommand>, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shutdown = Shutdown::new();
+        let stop = shutdown.clone();
+        let Self {
+            config,
+            tick,
+            mut scanner,
+        } = self;
+        let join = std::thread::Builder::new()
+            .name("pippipit-sensors".into())
+            .spawn(move || {
+                loop {
+                    let sample = scanner.read(&config).map_err(|e| e.to_string());
+                    if stop.is_requested() || samples.send(sample).is_err() {
+                        return;
+                    }
+                    let deadline = Instant::now() + tick;
+                    match wait_for_commands(&rx, &stop, deadline, COALESCE_WINDOW) {
+                        None => return,
+                        // A refresh is also the moment a changed threshold gets noticed.
+                        Some(commands) if !commands.is_empty() => scanner.forget_thresholds(),
+                        Some(_) => {}
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn the sensor thread: {e}"))?;
+        Ok(ProviderHandle::detached(tx, shutdown, join))
+    }
 }
 
 #[cfg(test)]
@@ -564,6 +698,189 @@ mod tests {
     }
 }
 
+/// Driving [`Scanner`] and [`SensorProvider`] against a hwmon tree made on disk.
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    /// A fresh fake `/sys/class/hwmon` for a test, removed first in case a run was cut short.
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("pippipit-test-hwmon-{name}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// One chip directory. Each file is `(name, contents)`.
+    fn chip(root: &Path, dir: &str, name: &str, files: &[(&str, &str)]) {
+        let chip = root.join(dir);
+        std::fs::create_dir_all(&chip).unwrap();
+        std::fs::write(chip.join("name"), format!("{name}\n")).unwrap();
+        for (file, contents) in files {
+            std::fs::write(chip.join(file), format!("{contents}\n")).unwrap();
+        }
+    }
+
+    fn cpu(root: &Path, crit: &str) {
+        chip(
+            root,
+            "hwmon0",
+            "k10temp",
+            &[
+                ("temp1_input", "40000"),
+                ("temp1_label", "Tctl"),
+                ("temp1_crit", crit),
+            ],
+        );
+    }
+
+    fn keys(readings: &[Reading]) -> Vec<&str> {
+        readings.iter().map(|r| r.key.as_str()).collect()
+    }
+
+    #[test]
+    fn a_costly_chip_is_read_only_when_opted_in() {
+        let root = scratch("opt-in");
+        cpu(&root, "100000");
+        chip(&root, "hwmon1", "mt7921_phy0", &[("temp1_input", "52000")]);
+
+        let config = SensorsConfig::default();
+        let out = Scanner::new(&root).read(&config).unwrap();
+        assert_eq!(keys(&out), ["k10temp/Tctl"]);
+
+        let config = SensorsConfig {
+            opt_in: vec!["mt7921*".into()],
+            ..SensorsConfig::default()
+        };
+        let out = Scanner::new(&root).read(&config).unwrap();
+        assert_eq!(keys(&out), ["k10temp/Tctl", "mt7921_phy0"]);
+    }
+
+    #[test]
+    fn thresholds_are_read_once_until_forgotten() {
+        let root = scratch("thresholds");
+        cpu(&root, "100000");
+        let config = SensorsConfig::default();
+        let mut scanner = Scanner::new(&root);
+
+        assert_eq!(scanner.read(&config).unwrap()[0].crit, 100.0);
+
+        cpu(&root, "80000");
+        assert_eq!(
+            scanner.read(&config).unwrap()[0].crit,
+            100.0,
+            "a later scan keeps the threshold it read first"
+        );
+
+        scanner.forget_thresholds();
+        assert_eq!(scanner.read(&config).unwrap()[0].crit, 80.0);
+    }
+
+    /// Only the thresholds are kept: the temperature itself is read on every scan.
+    #[test]
+    fn the_temperature_is_read_every_time() {
+        let root = scratch("every-time");
+        cpu(&root, "100000");
+        let config = SensorsConfig::default();
+        let mut scanner = Scanner::new(&root);
+        assert_eq!(scanner.read(&config).unwrap()[0].celsius, 40.0);
+        std::fs::write(root.join("hwmon0/temp1_input"), "45000\n").unwrap();
+        assert_eq!(scanner.read(&config).unwrap()[0].celsius, 45.0);
+    }
+
+    #[test]
+    fn a_sensor_that_appears_later_gets_its_thresholds() {
+        let root = scratch("appears");
+        cpu(&root, "100000");
+        let config = SensorsConfig::default();
+        let mut scanner = Scanner::new(&root);
+        scanner.read(&config).unwrap();
+
+        chip(
+            &root,
+            "hwmon1",
+            "nvme",
+            &[
+                ("temp1_input", "35000"),
+                ("temp1_label", "Composite"),
+                ("temp1_max", "70000"),
+                ("temp1_crit", "85000"),
+            ],
+        );
+        let out = scanner.read(&config).unwrap();
+        let drive = out.iter().find(|r| r.key == "nvme/Composite").unwrap();
+        assert_eq!((drive.warn, drive.crit), (70.0, 85.0));
+    }
+
+    /// The config's own thresholds still beat what sysfs says, kept or not.
+    #[test]
+    fn an_entry_threshold_beats_the_kept_one() {
+        let root = scratch("entry-wins");
+        cpu(&root, "100000");
+        let mut config = SensorsConfig::default();
+        let mut scanner = Scanner::new(&root);
+        scanner.read(&config).unwrap();
+
+        config.entry = vec![crate::config::SensorEntry {
+            key: "k10temp/Tctl".into(),
+            group: None,
+            label: None,
+            warn: Some(60.0),
+            crit: Some(70.0),
+        }];
+        let out = scanner.read(&config).unwrap();
+        assert_eq!((out[0].warn, out[0].crit), (60.0, 70.0));
+    }
+
+    /// The provider opens with a read, and a refresh reads the thresholds again.
+    #[test]
+    fn the_provider_reads_at_once_and_a_refresh_rereads_the_thresholds() {
+        let root = scratch("provider");
+        cpu(&root, "100000");
+
+        let mut collected: Vec<Result<Vec<Reading>, String>> = Vec::new();
+        let mut event_loop = calloop::EventLoop::<Vec<_>>::try_new().unwrap();
+        let (samples, rx) = calloop::channel::channel();
+        event_loop
+            .handle()
+            .insert_source(rx, |message, _, out: &mut Vec<_>| {
+                if let calloop::channel::Event::Msg(sample) = message {
+                    out.push(sample);
+                }
+            })
+            .unwrap();
+
+        let provider = SensorProvider {
+            config: SensorsConfig::default(),
+            tick: Duration::from_secs(3600),
+            scanner: Scanner::new(&root),
+        }
+        .spawn(samples)
+        .unwrap();
+
+        let wait_for =
+            |count: usize, event_loop: &mut calloop::EventLoop<Vec<_>>, collected: &mut Vec<_>| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while collected.len() < count && Instant::now() < deadline {
+                    event_loop
+                        .dispatch(Some(Duration::from_millis(50)), collected)
+                        .unwrap();
+                }
+            };
+
+        wait_for(1, &mut event_loop, &mut collected);
+        assert_eq!(collected.len(), 1, "a read at startup, without being asked");
+        assert_eq!(collected[0].as_ref().unwrap()[0].crit, 100.0);
+
+        // The tick is an hour away, so the second sample can only be the refresh.
+        cpu(&root, "80000");
+        provider.sender().send(SensorCommand::Refresh).unwrap();
+        wait_for(2, &mut event_loop, &mut collected);
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[1].as_ref().unwrap()[0].crit, 80.0);
+    }
+}
+
 #[cfg(test)]
 mod live_tests {
     use super::*;
@@ -582,7 +899,7 @@ mod live_tests {
     #[ignore = "reads live sensors; its output describes this machine"]
     fn dump_live_sensors() {
         let cfg = SensorsConfig::default();
-        match read_all(&cfg) {
+        match Scanner::system().read(&cfg) {
             Ok(readings) => {
                 for r in &readings {
                     println!(

@@ -43,6 +43,9 @@ layout = "auto"   # auto | 2-pane | 2-pane-narrow | 1-pane | bar
 [workspaces]
 count = 8
 
+[sensors]
+opt_in = ["mt7921*"]   # read a Wi-Fi chip too, which is left alone by default
+
 [audio]
 step       = 1
 max_volume = 150

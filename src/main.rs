@@ -149,6 +149,7 @@ fn main() -> Result<()> {
 /// add up; asked to stop together they wind down side by side. The fields are dropped
 /// after this runs, which is where each one is waited for.
 struct Providers {
+    sensors: sources::provider::ProviderHandle<sources::sensors::SensorCommand>,
     network: sources::provider::ProviderHandle<sources::network::NetworkCommand>,
     audio: sources::provider::ProviderHandle<sources::audio::AudioCommand>,
     media: sources::provider::ProviderHandle<sources::media::MediaCommand>,
@@ -158,6 +159,7 @@ struct Providers {
 
 impl Drop for Providers {
     fn drop(&mut self) {
+        self.sensors.stop();
         self.network.stop();
         self.audio.stop();
         self.media.stop();
@@ -183,16 +185,22 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
         })
         .map_err(|err| anyhow::anyhow!("failed to insert timer source: {err}"))?;
 
-    let sensor_tick = Duration::from_millis(config.general.sensor_tick_ms.max(200));
+    // The temperatures are read on their own thread and pushed here, opening with a read.
+    let (sensor_samples, sensor_rx) = channel::<Result<Vec<sources::sensors::Reading>, String>>();
+    let sensors = sources::sensors::SensorProvider {
+        config: config.sensors.clone(),
+        tick: Duration::from_millis(config.general.sensor_tick_ms.max(200)),
+        scanner: sources::sensors::Scanner::system(),
+    }
+    .spawn(sensor_samples)
+    .map_err(|err| anyhow::anyhow!("{err}"))?;
     handle
-        .insert_source(
-            Timer::from_duration(sensor_tick),
-            move |_deadline, _, ctx: &mut AppCtx<'_>| {
-                ctx.state.refresh_sensors();
-                TimeoutAction::ToDuration(sensor_tick)
-            },
-        )
-        .map_err(|err| anyhow::anyhow!("failed to insert sensor timer source: {err}"))?;
+        .insert_source(sensor_rx, |message, _, ctx: &mut AppCtx<'_>| {
+            if let ChannelEvent::Msg(sample) = message {
+                ctx.state.reduce(Event::Sensors(sample));
+            }
+        })
+        .map_err(|err| anyhow::anyhow!("failed to insert sensor source: {err}"))?;
 
     let network_tick = Duration::from_millis(config.general.network_tick_ms.max(500));
     // The network reads on its own thread and pushes each sample here. Its own tick paces
@@ -346,6 +354,7 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
         terminal,
     };
     ctx.state.power_tx = Some(power_tx);
+    ctx.state.sensor_tx = Some(sensors.sender());
     ctx.state.network_tx = Some(network.sender());
     ctx.state.audio_tx = Some(audio.sender());
     ctx.state.media_tx = Some(media.sender());
@@ -355,6 +364,7 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
     // From here they are held together, so that quitting asks all of them to stop before
     // waiting on any of them.
     let _providers = Providers {
+        sensors,
         network,
         audio,
         media,
@@ -362,10 +372,8 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
         art,
     };
 
-    // The temperatures are read here and now, since nothing else will until the first
-    // tick; the workspaces are asked for, and answer when the provider gets to it.
-    // Network, audio and media need neither: each opens with a read of its own.
-    ctx.state.refresh_sensors();
+    // The workspaces are asked for, and answer when the provider gets to it. Sensors,
+    // network, audio and media need no asking: each opens with a read of its own.
     ctx.state.refresh_workspaces();
 
     // The first draw.

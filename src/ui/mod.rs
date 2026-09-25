@@ -728,7 +728,10 @@ mod tests {
     #[ignore = "reads live sources; its output describes this machine"]
     fn dump_live_render() {
         let mut state = AppState::new(Config::default());
-        state.refresh_sensors();
+        let readings = crate::sources::sensors::Scanner::system()
+            .read(&state.config.sensors)
+            .map_err(|e| e.to_string());
+        state.reduce(crate::event::Event::Sensors(readings));
         state.refresh_audio();
         state.refresh_workspaces();
         state.refresh_network();

@@ -10,7 +10,7 @@
 
 [general]
 tick_ms         = 1000   # clock update interval
-sensor_tick_ms  = 5000   # temperature interval (reads /sys directly, so it is cheap)
+sensor_tick_ms  = 5000   # temperature interval (reads /sys on a thread of its own)
 network_tick_ms = 5000   # network interval (spawns ip / wpa_cli)
 history_len     = 60     # samples kept for the sparklines
                          # this is also the ceiling on how wide one can draw: the
@@ -74,6 +74,13 @@ sparkline = ["CPU", "GPU"]
 
 # The order the groups appear in. A group not listed here goes last.
 group_order = ["CPU", "GPU", "WiFi", "NVMe", "MB"]
+
+# Chips whose every read does real work in the hardware are not read unless named here,
+# by hwmon chip name (a trailing * matches by prefix). Built in are the Wi-Fi chips:
+# an mt7921* read wakes the radio out of power saving and can take up to 3 s, and an
+# iwlwifi* read is a command to the firmware. Name one to see its temperature, say
+# while chasing a Wi-Fi problem: opt_in = ["mt7921*"]
+opt_in = []
 
 # Overrides mapping a sensor key to the label shown for it, taking priority over the
 # built-in table. A trailing * matches by prefix.

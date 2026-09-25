@@ -66,7 +66,8 @@ impl Shutdown {
 
 /// What the rest of the program holds a provider by.
 ///
-/// Dropping it stops the thread and waits for it. The stop signal is what ends the wait
+/// Dropping it stops the thread and waits for it, unless it was made
+/// [`detached`](ProviderHandle::detached). The stop signal is what ends the wait
 /// the thread is in, so the join needs no timeout: every wait a provider may sit in
 /// checks the signal within [`STOP_CHECK_INTERVAL`]. Other senders may still be alive,
 /// so closing this one is not what stops anything.
@@ -82,6 +83,20 @@ impl<C> ProviderHandle<C> {
             commands: Some(commands),
             shutdown,
             join: Some(join),
+        }
+    }
+
+    /// A handle whose drop asks the thread to stop but does not wait for it.
+    ///
+    /// For a thread that may be stuck in a call nothing can interrupt, such as a sysfs
+    /// read inside a driver. Joining it would make quitting wait for as long as the call
+    /// does; detached, the thread ends at its next stop check or with the process.
+    pub fn detached(commands: Sender<C>, shutdown: Shutdown, join: JoinHandle<()>) -> Self {
+        drop(join);
+        Self {
+            commands: Some(commands),
+            shutdown,
+            join: None,
         }
     }
 

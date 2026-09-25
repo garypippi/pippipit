@@ -142,6 +142,12 @@ pub struct SensorsConfig {
     pub group_map: BTreeMap<String, String>,
     /// The order the groups appear in. A group not listed here goes last.
     pub group_order: Vec<String>,
+    /// Chips whose every read costs the hardware something, read anyway.
+    ///
+    /// They are left unread unless named here, by hwmon chip name; a trailing `*`
+    /// matches by prefix. Which chips those are is built in: see `COSTLY` in the
+    /// sensor source.
+    pub opt_in: Vec<String>,
     /// Overrides mapping a sensor key to the label shown for it, taking priority over
     /// the built-in table.
     ///
@@ -182,6 +188,7 @@ impl Default for SensorsConfig {
                 .map(|g| g.to_string())
                 .collect(),
             label_map: BTreeMap::new(),
+            opt_in: Vec::new(),
         }
     }
 }
@@ -786,6 +793,7 @@ mod tests {
         assert_eq!(parsed.sensors.sparkline, default.sensors.sparkline);
         assert_eq!(parsed.sensors.group_order, default.sensors.group_order);
         assert_eq!(parsed.sensors.group_map, default.sensors.group_map);
+        assert_eq!(parsed.sensors.opt_in, default.sensors.opt_in);
         assert_eq!(parsed.power.screen_off, default.power.screen_off);
         assert_eq!(parsed.power.suspend, default.power.suspend);
         assert_eq!(parsed.power.poweroff, default.power.poweroff);

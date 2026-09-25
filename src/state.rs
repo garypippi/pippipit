@@ -14,7 +14,7 @@ use crate::sources::hyprland::{HyprlandCommand, HyprlandSample};
 use crate::sources::media::MediaCommand;
 use crate::sources::network::NetworkCommand;
 use crate::sources::power::{self, PowerAction};
-use crate::sources::sensors;
+use crate::sources::sensors::SensorCommand;
 use crate::store::{AudioStore, MediaStore, NetworkStore, SensorStore, UiState, WorkspaceStore};
 use crate::ui::hit::{Action, AudioTarget, ratio_at, volume_at};
 
@@ -29,6 +29,8 @@ pub struct AppState {
     pub ui: UiState,
     /// The channel the delayed-execution thread reports its result on.
     pub power_tx: Option<calloop::channel::Sender<(PowerAction, Result<(), String>)>>,
+    /// Asks the sensor provider for a read. The sample comes back as `Event::Sensors`.
+    pub sensor_tx: Option<std::sync::mpsc::Sender<SensorCommand>>,
     /// Asks the network provider for a read. The sample comes back as `Event::Network`.
     pub network_tx: Option<std::sync::mpsc::Sender<NetworkCommand>>,
     /// Volume reads and writes both go here. Samples come back as `Event::Audio`.
@@ -59,6 +61,7 @@ impl AppState {
             media: MediaStore::default(),
             ui: UiState::default(),
             power_tx: None,
+            sensor_tx: None,
             network_tx: None,
             audio_tx: None,
             media_tx: None,
@@ -109,12 +112,12 @@ impl AppState {
         }
     }
 
-    /// Re-read the temperatures synchronously. It reads `/sys` directly, so the block is momentary.
-    ///
-    /// State updates always go through `reduce`, to keep one update point.
+    /// Ask for a fresh temperature read, thresholds included. The provider answers with
+    /// `Event::Sensors` later.
     pub fn refresh_sensors(&mut self) {
-        let result = sensors::read_all(&self.config.sensors).map_err(|e| e.to_string());
-        self.reduce(Event::Sensors(result));
+        if let Some(tx) = &self.sensor_tx {
+            let _ = tx.send(SensorCommand::Refresh);
+        }
     }
 
     /// Ask for a fresh volume read. The provider answers with `Event::Audio` later.
