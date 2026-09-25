@@ -2,9 +2,14 @@
 //!
 //! Every command is configurable, to absorb the differences between elogind, systemd and doas.
 
-use crate::util::proc;
+use std::sync::Arc;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
 use crate::config::{CommandsConfig, PowerConfig};
+use crate::sources::provider::{
+    CommandRunner, ProviderHandle, STOP_CHECK_INTERVAL, Shutdown, SystemRunner,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerAction {
@@ -47,44 +52,98 @@ impl PowerAction {
     }
 }
 
-/// Run the configured command.
+/// Run the configured command now.
 ///
 /// Passed as an argv array, never through a shell, so shell metacharacters in the config are not interpreted.
-///
-/// **Waits `config.delay_ms` before executing.**
-/// The release event of the Enter key or mouse button you just pressed would
-/// otherwise undo the suspend or DPMS immediately (the Hyprland config here has
-/// `key_press_enables_dpms` and `mouse_move_enables_dpms` on).
-/// **This function blocks. Call it from a dedicated thread.**
-pub fn run(
+fn execute(
     action: PowerAction,
     config: &PowerConfig,
-    commands: &CommandsConfig,
-) -> Result<(), String> {
-    if config.delay_ms > 0 {
-        std::thread::sleep(std::time::Duration::from_millis(config.delay_ms));
-    }
-    run_now(action, config, commands)
-}
-
-/// Run without the delay: for tests, and for callers that own the delay themselves.
-pub fn run_now(
-    action: PowerAction,
-    config: &PowerConfig,
-    commands: &CommandsConfig,
+    runner: &dyn CommandRunner,
 ) -> Result<(), String> {
     let argv = action.argv(config);
     let Some((program, args)) = argv.split_first() else {
         return Err(format!("no command configured for {}", action.label()));
     };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    // Suspend can block until resume, so it gets a longer budget than the rest.
-    proc::status(program, &args, commands.power_timeout())
+    runner.status(program, &args)
+}
+
+pub enum PowerCommand {
+    Run(PowerAction),
+}
+
+/// What running an action came to.
+#[derive(Debug, Clone)]
+pub struct PowerOutcome {
+    pub action: PowerAction,
+    pub result: Result<(), String>,
+}
+
+/// Runs the power actions on a thread of their own, so the delay before one never
+/// stalls the event loop.
+pub struct PowerProvider {
+    pub config: PowerConfig,
+    pub commands: CommandsConfig,
+}
+
+impl PowerProvider {
+    pub fn spawn(
+        self,
+        samples: calloop::channel::Sender<PowerOutcome>,
+    ) -> Result<ProviderHandle<PowerCommand>, String> {
+        self.spawn_with(samples, None)
+    }
+
+    /// `runner` stands in for the real commands, which is what lets a test press the
+    /// buttons without suspending the machine.
+    fn spawn_with(
+        self,
+        samples: calloop::channel::Sender<PowerOutcome>,
+        runner: Option<Arc<dyn CommandRunner>>,
+    ) -> Result<ProviderHandle<PowerCommand>, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shutdown = Shutdown::new();
+        let stop = shutdown.clone();
+        let join = std::thread::Builder::new()
+            .name("pippipit-power".into())
+            .spawn(move || {
+                // Suspend can hold the command until resume, so it gets the longer budget.
+                let runner: Arc<dyn CommandRunner> = runner.unwrap_or_else(|| {
+                    Arc::new(SystemRunner::new(
+                        self.commands.power_timeout(),
+                        stop.clone(),
+                    ))
+                });
+                let delay = Duration::from_millis(self.config.delay_ms);
+                loop {
+                    let action = match rx.recv_timeout(STOP_CHECK_INTERVAL) {
+                        Ok(PowerCommand::Run(action)) => action,
+                        Err(RecvTimeoutError::Timeout) if !stop.is_requested() => continue,
+                        Err(_) => return,
+                    };
+                    // The release event of the Enter key or mouse button just pressed
+                    // would otherwise undo the suspend or DPMS at once (with Hyprland's
+                    // `key_press_enables_dpms` / `mouse_move_enables_dpms` on). Quitting
+                    // during the wait cancels the action rather than leaving it to run.
+                    if !stop.sleep(delay) {
+                        return;
+                    }
+                    let result = execute(action, &self.config, runner.as_ref());
+                    if samples.send(PowerOutcome { action, result }).is_err() {
+                        return; // the event loop is gone
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn the power thread: {e}"))?;
+        Ok(ProviderHandle::new(tx, shutdown, join))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use std::time::Instant;
 
     #[test]
     fn screen_off_may_skip_confirm_by_default() {
@@ -135,7 +194,17 @@ mod tests {
             suspend: vec![],
             ..PowerConfig::default()
         };
-        assert!(run_now(PowerAction::Suspend, &c, &CommandsConfig::default()).is_err());
+        let fake = Fake::default();
+        assert!(execute(PowerAction::Suspend, &c, &fake).is_err());
+        assert!(fake.calls().is_empty());
+    }
+
+    /// The argv goes to the runner as it is, never through a shell.
+    #[test]
+    fn the_configured_argv_is_what_runs() {
+        let fake = Fake::default();
+        execute(PowerAction::ScreenOff, &PowerConfig::default(), &fake).unwrap();
+        assert_eq!(fake.calls(), ["hyprctl dispatch dpms off"]);
     }
 
     /// **A zero delay causes accidents.** The default must wait one second.
@@ -145,15 +214,97 @@ mod tests {
     }
 
     #[test]
-    fn delay_actually_elapses() {
-        let c = PowerConfig {
-            delay_ms: 120,
-            suspend: vec![],
-            ..PowerConfig::default()
-        };
-        let t0 = std::time::Instant::now();
-        let _ = run(PowerAction::Suspend, &c, &CommandsConfig::default());
-        assert!(t0.elapsed() >= std::time::Duration::from_millis(120));
+    fn the_delay_elapses_before_the_command_runs() {
+        let fake = Fake::default();
+        let (provider, mut event_loop, mut outcomes) = spawn(120, &fake);
+        let t0 = Instant::now();
+        provider
+            .sender()
+            .send(PowerCommand::Run(PowerAction::Suspend))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while outcomes.is_empty() && Instant::now() < deadline {
+            event_loop
+                .dispatch(Some(Duration::from_millis(20)), &mut outcomes)
+                .unwrap();
+        }
+        assert!(
+            t0.elapsed() >= Duration::from_millis(120),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert_eq!(fake.calls(), ["loginctl suspend"]);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].action, PowerAction::Suspend);
+        assert!(outcomes[0].result.is_ok());
+    }
+
+    /// Quitting during the delay must not leave a suspend behind to go off later.
+    #[test]
+    fn quitting_during_the_delay_cancels_the_action() {
+        let fake = Fake::default();
+        let (provider, _event_loop, _outcomes) = spawn(30_000, &fake);
+        provider
+            .sender()
+            .send(PowerCommand::Run(PowerAction::PowerOff))
+            .unwrap();
+        // Let the thread take the command and start waiting.
+        std::thread::sleep(Duration::from_millis(50));
+        let t0 = Instant::now();
+        drop(provider);
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        assert!(fake.calls().is_empty(), "nothing ran: {:?}", fake.calls());
+    }
+
+    /// Records what it was asked to run and pretends it worked.
+    #[derive(Clone, Default)]
+    struct Fake {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Fake {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl CommandRunner for Fake {
+        fn output(&self, program: &str, args: &[&str]) -> Result<String, String> {
+            let mut call = vec![program];
+            call.extend_from_slice(args);
+            self.calls.lock().unwrap().push(call.join(" "));
+            Ok(String::new())
+        }
+    }
+
+    fn spawn(
+        delay_ms: u64,
+        fake: &Fake,
+    ) -> (
+        ProviderHandle<PowerCommand>,
+        calloop::EventLoop<'static, Vec<PowerOutcome>>,
+        Vec<PowerOutcome>,
+    ) {
+        let event_loop = calloop::EventLoop::<Vec<PowerOutcome>>::try_new().unwrap();
+        let (samples, rx) = calloop::channel::channel();
+        event_loop
+            .handle()
+            .insert_source(rx, |message, _, out: &mut Vec<PowerOutcome>| {
+                if let calloop::channel::Event::Msg(outcome) = message {
+                    out.push(outcome);
+                }
+            })
+            .unwrap();
+        let provider = PowerProvider {
+            config: PowerConfig {
+                delay_ms,
+                ..PowerConfig::default()
+            },
+            commands: CommandsConfig::default(),
+        }
+        .spawn_with(samples, Some(Arc::new(fake.clone())))
+        .unwrap();
+        (provider, event_loop, Vec::new())
     }
 
     #[test]

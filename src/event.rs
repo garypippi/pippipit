@@ -8,6 +8,7 @@ use crate::sources::audio::AudioSample;
 use crate::sources::hyprland::HyprlandSample;
 use crate::sources::media::MediaSample;
 use crate::sources::network::Network;
+use crate::sources::power::PowerOutcome;
 use crate::sources::sensors::Reading;
 
 #[derive(Debug, Clone)]
@@ -26,6 +27,8 @@ pub enum Event {
     Network(Result<Network, String>),
     /// The media provider reported: a new track state, or a failure.
     Media(MediaSample),
+    /// A power action finished running, or failed to.
+    Power(PowerOutcome),
     /// Force a refresh of every source.
     Refresh,
     /// A request to quit.

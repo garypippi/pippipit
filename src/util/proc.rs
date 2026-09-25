@@ -2,14 +2,25 @@
 //!
 //! `pactl`, `wpa_cli`, `ip` and `playerctl` can all hang when the daemon behind them
 //! (PipeWire, wpa_supplicant, Hyprland) stops responding.
-//! They are called synchronously from the event loop, so waiting forever **freezes input, drawing and quitting alike**.
+//! They run on a provider's thread, so waiting forever would leave that provider stuck
+//! for good, with its part of the panel frozen on the last sample.
 
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Return stdout as a string. Past `timeout` the child is killed and this errors.
+/// [`output_until`] with nothing to cancel it but the timeout.
+#[cfg(test)]
+fn output(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+    output_until(program, args, timeout, &|| false)
+}
+
+/// Return stdout as a string. Past `timeout`, or once `cancel` says so, the child is
+/// killed and this errors.
+///
+/// A provider being stopped cancels: without that, a stop has to wait out the timeout
+/// of whatever command happens to be running.
 ///
 /// **stdout is drained by a separate thread for as long as the child runs.**
 /// Waiting for exit and only then reading deadlocks once the output exceeds the pipe
@@ -21,14 +32,6 @@ use std::time::{Duration, Instant};
 ///
 /// and a perfectly healthy command gets reported as a timeout.
 /// `pactl -f json list sources` clears 64KB easily on a system with many devices.
-pub fn output(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
-    output_until(program, args, timeout, &|| false)
-}
-
-/// As [`output`], but `cancel` also cuts the child off.
-///
-/// A provider being stopped calls this: without it, a stop has to wait out the timeout of
-/// whatever command happens to be running.
 pub fn output_until(
     program: &str,
     args: &[&str],
@@ -146,11 +149,6 @@ pub fn die_with_parent(command: &mut Command) -> &mut Command {
             Ok(())
         })
     }
-}
-
-/// Wait for exit without reading the output. For the control paths: volume, playback.
-pub fn status(program: &str, args: &[&str], timeout: Duration) -> Result<(), String> {
-    output(program, args, timeout).map(|_| ())
 }
 
 #[cfg(test)]

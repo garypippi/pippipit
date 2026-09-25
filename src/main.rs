@@ -15,10 +15,12 @@ use std::io::{self, Stdout};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use calloop::EventLoop;
+use std::sync::mpsc::Sender;
+
 use calloop::channel::{Event as ChannelEvent, channel};
 use calloop::signals::{Signal, Signals};
 use calloop::timer::{TimeoutAction, Timer};
+use calloop::{EventLoop, LoopHandle};
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event as TermEvent, read as read_term,
 };
@@ -31,7 +33,8 @@ use ratatui::backend::CrosstermBackend;
 
 use crate::config::{Config, SignalName};
 use crate::event::Event;
-use crate::state::AppState;
+use crate::sources::provider::ProviderHandle;
+use crate::state::{AppState, Senders};
 
 type Tui = Terminal<CrosstermBackend<Stdout>>;
 
@@ -146,26 +149,60 @@ fn main() -> Result<()> {
 /// The provider threads the panel runs, stopped as a group.
 ///
 /// Dropped one at a time they each take up to their stop-check interval, and the waits
-/// add up; asked to stop together they wind down side by side. The fields are dropped
+/// add up; asked to stop together they wind down side by side. The handles are dropped
 /// after this runs, which is where each one is waited for.
+#[derive(Default)]
 struct Providers {
-    sensors: sources::provider::ProviderHandle<sources::sensors::SensorCommand>,
-    network: sources::provider::ProviderHandle<sources::network::NetworkCommand>,
-    audio: sources::provider::ProviderHandle<sources::audio::AudioCommand>,
-    media: sources::provider::ProviderHandle<sources::media::MediaCommand>,
-    hyprland: sources::provider::ProviderHandle<sources::hyprland::HyprlandCommand>,
-    art: Option<sources::provider::ProviderHandle<sources::art::ArtCommand>>,
+    running: Vec<Box<dyn Stop>>,
+}
+
+/// What `Providers` needs of a handle, whatever its commands are.
+trait Stop {
+    fn stop(&self);
+}
+
+impl<C> Stop for ProviderHandle<C> {
+    fn stop(&self) {
+        ProviderHandle::stop(self);
+    }
+}
+
+impl Providers {
+    /// Keep a provider running until the panel quits, and hand back the way in to it.
+    fn hold<C: 'static>(&mut self, provider: ProviderHandle<C>) -> Sender<C> {
+        let sender = provider.sender();
+        self.running.push(Box::new(provider));
+        sender
+    }
+
+    /// Start a provider whose samples arrive as `event`, and hold it.
+    ///
+    /// `spawn` is given the channel the provider sends on; each thing it sends becomes
+    /// `event(sample)` and goes through `AppState::reduce`.
+    fn wire<S: 'static, C: 'static>(
+        &mut self,
+        handle: &LoopHandle<'_, AppCtx<'_>>,
+        name: &str,
+        spawn: impl FnOnce(calloop::channel::Sender<S>) -> Result<ProviderHandle<C>, String>,
+        event: fn(S) -> Event,
+    ) -> Result<Sender<C>> {
+        let (samples, rx) = channel::<S>();
+        let provider = spawn(samples).map_err(|err| anyhow::anyhow!("{err}"))?;
+        handle
+            .insert_source(rx, move |message, _, ctx: &mut AppCtx<'_>| {
+                if let ChannelEvent::Msg(sample) = message {
+                    ctx.state.reduce(event(sample));
+                }
+            })
+            .map_err(|err| anyhow::anyhow!("failed to insert the {name} source: {err}"))?;
+        Ok(self.hold(provider))
+    }
 }
 
 impl Drop for Providers {
     fn drop(&mut self) {
-        self.sensors.stop();
-        self.network.stop();
-        self.audio.stop();
-        self.media.stop();
-        self.hyprland.stop();
-        if let Some(art) = &self.art {
-            art.stop();
+        for provider in &self.running {
+            provider.stop();
         }
     }
 }
@@ -185,61 +222,6 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
         })
         .map_err(|err| anyhow::anyhow!("failed to insert timer source: {err}"))?;
 
-    // The temperatures are read on their own thread and pushed here, opening with a read.
-    let (sensor_samples, sensor_rx) = channel::<Result<Vec<sources::sensors::Reading>, String>>();
-    let sensors = sources::sensors::SensorProvider {
-        config: config.sensors.clone(),
-        tick: Duration::from_millis(config.general.sensor_tick_ms.max(200)),
-        scanner: sources::sensors::Scanner::system(),
-    }
-    .spawn(sensor_samples)
-    .map_err(|err| anyhow::anyhow!("{err}"))?;
-    handle
-        .insert_source(sensor_rx, |message, _, ctx: &mut AppCtx<'_>| {
-            if let ChannelEvent::Msg(sample) = message {
-                ctx.state.reduce(Event::Sensors(sample));
-            }
-        })
-        .map_err(|err| anyhow::anyhow!("failed to insert sensor source: {err}"))?;
-
-    let network_tick = Duration::from_millis(config.general.network_tick_ms.max(500));
-    // The network reads on its own thread and pushes each sample here. Its own tick paces
-    // it, and the handle stops the thread when it goes out of scope at the end of `run`.
-    let (network_samples, network_rx) = channel::<Result<sources::network::Network, String>>();
-    let network = sources::network::NetworkProvider {
-        config: config.network.clone(),
-        commands: config.commands.clone(),
-        tick: network_tick,
-    }
-    .spawn(network_samples)
-    .map_err(|err| anyhow::anyhow!("{err}"))?;
-    handle
-        .insert_source(network_rx, |message, _, ctx: &mut AppCtx<'_>| {
-            if let ChannelEvent::Msg(sample) = message {
-                ctx.state.reduce(Event::Network(sample));
-            }
-        })
-        .map_err(|err| anyhow::anyhow!("failed to insert network source: {err}"))?;
-
-    // Volume reads and writes share one thread, so a wheel spin cannot pile up: the
-    // notches waiting behind the first one collapse into a single `pactl` call.
-    let (audio_samples, audio_rx) = channel::<sources::audio::AudioSample>();
-    let audio = sources::audio::AudioProvider {
-        config: config.audio.clone(),
-        commands: config.commands.clone(),
-        tick: (config.audio.poll_ms > 0)
-            .then(|| Duration::from_millis(config.audio.poll_ms.max(500))),
-    }
-    .spawn(audio_samples)
-    .map_err(|err| anyhow::anyhow!("{err}"))?;
-    handle
-        .insert_source(audio_rx, |message, _, ctx: &mut AppCtx<'_>| {
-            if let ChannelEvent::Msg(sample) = message {
-                ctx.state.reduce(Event::Audio(sample));
-            }
-        })
-        .map_err(|err| anyhow::anyhow!("failed to insert audio source: {err}"))?;
-
     // A signal triggers an immediate refresh (a Hyprland keybind sends it with `pkill`).
     let audio_signal = to_signal(config.signals.audio);
     let refresh_signal = to_signal(config.signals.refresh_all);
@@ -256,69 +238,116 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
         )
         .map_err(|err| anyhow::anyhow!("failed to insert signal source: {err}"))?;
 
-    // A power command waits `delay_ms` before running.
-    // To keep the UI alive during that wait, it runs on its own thread and only the result comes back.
-    let (power_tx, power_rx) = channel::<(sources::power::PowerAction, Result<(), String>)>();
-    handle
-        .insert_source(power_rx, |message, _, ctx: &mut AppCtx<'_>| {
-            if let ChannelEvent::Msg((action, result)) = message {
-                ctx.state.on_power_result(action, result);
-            }
-        })
-        .map_err(|err| anyhow::anyhow!("failed to insert power source: {err}"))?;
+    let network_tick = Duration::from_millis(config.general.network_tick_ms.max(500));
 
-    // mpris arrives as pushes from a resident `playerctl -F`, read on a thread of its own.
-    // The transport controls run there too, in the order they were pressed.
-    let (media_samples, media_rx) = channel::<sources::media::MediaSample>();
-    let media = sources::media::MediaProvider {
-        commands: config.commands.clone(),
-        mpris: config.mpris.clone(),
-        liveness_tick: network_tick,
-    }
-    .spawn(media_samples)
-    .map_err(|err| anyhow::anyhow!("{err}"))?;
-    handle
-        .insert_source(media_rx, |message, _, ctx: &mut AppCtx<'_>| {
-            if let ChannelEvent::Msg(sample) = message {
-                ctx.state.reduce(Event::Media(sample));
-            }
-        })
-        .map_err(|err| anyhow::anyhow!("failed to insert media source: {err}"))?;
-
-    // Hyprland's socket2 is watched on a reader thread, which only reports. The
-    // coordinator behind it turns a burst of events into a single re-read, and answers
-    // workspace switches in the order they were clicked.
-    let (hypr_samples, hypr_rx) = channel::<sources::hyprland::HyprlandSample>();
-    let hyprland = sources::hyprland::HyprlandProvider {
-        workspaces: config.workspaces.clone(),
-        commands: config.commands.clone(),
-        // Only the art cares which window has focus.
-        focus: config.art.enabled,
-    }
-    .spawn(hypr_samples)
-    .map_err(|err| anyhow::anyhow!("{err}"))?;
-    handle
-        .insert_source(hypr_rx, |message, _, ctx: &mut AppCtx<'_>| {
-            if let ChannelEvent::Msg(sample) = message {
-                ctx.state.reduce(Event::Workspaces(sample));
-            }
-        })
-        .map_err(|err| anyhow::anyhow!("failed to insert hyprland source: {err}"))?;
-
-    // The album art has a resident Überzug++ of its own. It is told where to draw after
-    // each draw and which window has focus as that changes, and says nothing back.
-    let art = config
-        .art
-        .enabled
-        .then(|| {
-            sources::art::ArtProvider {
-                config: config.art.clone(),
-                commands: config.commands.clone(),
-            }
-            .spawn()
-        })
-        .transpose()
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    // Each provider runs on its own thread and opens with a read of its own, except the
+    // workspaces, which are asked for below, and power, which waits to be pressed.
+    let mut providers = Providers::default();
+    let senders = Senders {
+        sensors: providers.wire(
+            &handle,
+            "sensor",
+            |tx| {
+                sources::sensors::SensorProvider {
+                    config: config.sensors.clone(),
+                    tick: Duration::from_millis(config.general.sensor_tick_ms.max(200)),
+                    scanner: sources::sensors::Scanner::system(),
+                }
+                .spawn(tx)
+            },
+            Event::Sensors,
+        )?,
+        network: providers.wire(
+            &handle,
+            "network",
+            |tx| {
+                sources::network::NetworkProvider {
+                    config: config.network.clone(),
+                    commands: config.commands.clone(),
+                    tick: network_tick,
+                }
+                .spawn(tx)
+            },
+            Event::Network,
+        )?,
+        // Volume reads and writes share one thread, so a wheel spin cannot pile up: the
+        // notches waiting behind the first one collapse into a single `pactl` call.
+        audio: providers.wire(
+            &handle,
+            "audio",
+            |tx| {
+                sources::audio::AudioProvider {
+                    config: config.audio.clone(),
+                    commands: config.commands.clone(),
+                    tick: (config.audio.poll_ms > 0)
+                        .then(|| Duration::from_millis(config.audio.poll_ms.max(500))),
+                }
+                .spawn(tx)
+            },
+            Event::Audio,
+        )?,
+        // mpris arrives as pushes from a resident `playerctl -F`, read on a thread of its
+        // own. The transport controls run there too, in the order they were pressed.
+        media: providers.wire(
+            &handle,
+            "media",
+            |tx| {
+                sources::media::MediaProvider {
+                    commands: config.commands.clone(),
+                    mpris: config.mpris.clone(),
+                    liveness_tick: network_tick,
+                }
+                .spawn(tx)
+            },
+            Event::Media,
+        )?,
+        // Hyprland's socket2 is watched on a reader thread, which only reports. The
+        // coordinator behind it turns a burst of events into a single re-read, and
+        // answers workspace switches in the order they were clicked.
+        hyprland: providers.wire(
+            &handle,
+            "hyprland",
+            |tx| {
+                sources::hyprland::HyprlandProvider {
+                    workspaces: config.workspaces.clone(),
+                    commands: config.commands.clone(),
+                    // Only the art cares which window has focus.
+                    focus: config.art.enabled,
+                }
+                .spawn(tx)
+            },
+            Event::Workspaces,
+        )?,
+        // A power action waits `delay_ms` before running, on this thread rather than
+        // the event loop's, so the panel stays alive through the wait.
+        power: providers.wire(
+            &handle,
+            "power",
+            |tx| {
+                sources::power::PowerProvider {
+                    config: config.power.clone(),
+                    commands: config.commands.clone(),
+                }
+                .spawn(tx)
+            },
+            Event::Power,
+        )?,
+        // The album art has a resident Überzug++ of its own. It is told where to draw
+        // after each draw and which window has focus as that changes, and says nothing back.
+        art: match config.art.enabled {
+            true => Some(
+                providers.hold(
+                    sources::art::ArtProvider {
+                        config: config.art.clone(),
+                        commands: config.commands.clone(),
+                    }
+                    .spawn()
+                    .map_err(|err| anyhow::anyhow!("{err}"))?,
+                ),
+            ),
+            false => None,
+        },
+    };
 
     // Terminal input comes from a **blocking read on a dedicated thread**.
     //
@@ -350,30 +379,14 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
         .map_err(|err| anyhow::anyhow!("failed to insert input source: {err}"))?;
 
     let mut ctx = AppCtx {
-        state: AppState::new(config),
+        state: AppState::new(config, senders),
         terminal,
     };
-    ctx.state.power_tx = Some(power_tx);
-    ctx.state.sensor_tx = Some(sensors.sender());
-    ctx.state.network_tx = Some(network.sender());
-    ctx.state.audio_tx = Some(audio.sender());
-    ctx.state.media_tx = Some(media.sender());
-    ctx.state.hyprland_tx = Some(hyprland.sender());
-    ctx.state.art_tx = art.as_ref().map(|art| art.sender());
-
-    // From here they are held together, so that quitting asks all of them to stop before
+    // Held until `run` returns, so that quitting asks every provider to stop before
     // waiting on any of them.
-    let _providers = Providers {
-        sensors,
-        network,
-        audio,
-        media,
-        hyprland,
-        art,
-    };
+    let _providers = providers;
 
-    // The workspaces are asked for, and answer when the provider gets to it. Sensors,
-    // network, audio and media need no asking: each opens with a read of its own.
+    // The workspaces are asked for, and answer when the provider gets to it.
     ctx.state.refresh_workspaces();
 
     // The first draw.

@@ -123,6 +123,7 @@ fn draw_placeholder(frame: &mut Frame, area: Rect, state: &AppState, theme: &The
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::state::Senders;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -140,7 +141,7 @@ mod tests {
         use crate::sources::sensors::Reading;
         use crate::util::sparkline::Ring;
 
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
 
         state.audio.latest = Audio {
             sink: Some(Device {
@@ -727,7 +728,7 @@ mod tests {
     #[test]
     #[ignore = "reads live sources; its output describes this machine"]
     fn dump_live_render() {
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         let readings = crate::sources::sensors::Scanner::system()
             .read(&state.config.sensors)
             .map_err(|e| e.to_string());
@@ -812,7 +813,7 @@ mod tests {
             LayoutSetting::Bar,
         ] {
             for (w, h) in [(145, 18), (130, 18), (60, 4), (20, 2), (8, 6), (5, 1)] {
-                let mut state = AppState::new(Config::default());
+                let mut state = AppState::new(Config::default(), Senders::disconnected());
                 state.config.general.layout = setting;
                 let mut hits = HitMap::default();
                 let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -830,6 +831,7 @@ mod boot_tests {
     use super::*;
     use crate::config::Config;
     use crate::sources::network::{Interface, Kind, Network, Wireless};
+    use crate::state::Senders;
     use crate::ui::hit::Action;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -920,7 +922,7 @@ mod boot_tests {
     /// else the machine has - and it has to say so whether or not it can be clicked.
     #[test]
     fn the_selector_names_every_interface() {
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         crowded(&mut state);
         let out = draw_once(&mut state);
         for name in ["wlp11s0", "docker0", "veth1a2b3c4", "enp5s0"] {
@@ -933,7 +935,7 @@ mod boot_tests {
     /// Clicking a name shows that interface.
     #[test]
     fn clicking_a_name_shows_that_interface() {
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         crowded(&mut state);
         draw_once(&mut state);
         let (x, y) = select_action(&state.ui.hits, 3).expect("enp5s0 must be clickable");
@@ -950,7 +952,7 @@ mod boot_tests {
     /// a container starting would slide an index onto a different interface.
     #[test]
     fn the_selection_survives_the_list_being_reordered() {
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         crowded(&mut state);
         draw_once(&mut state);
         let (x, y) = select_action(&state.ui.hits, 3).expect("enp5s0 must be clickable");
@@ -970,7 +972,7 @@ mod boot_tests {
     /// A new interface must not steal the view from whatever is being looked at.
     #[test]
     fn a_new_interface_does_not_move_the_selection() {
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         crowded(&mut state);
         draw_once(&mut state);
         let (x, y) = select_action(&state.ui.hits, 1).expect("docker0 must be clickable");
@@ -988,7 +990,7 @@ mod boot_tests {
     /// `rank` has already made the most useful one.
     #[test]
     fn a_selection_that_disappears_falls_back_to_the_first() {
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         crowded(&mut state);
         state.network.selected = Some("enp5s0".into());
         state
@@ -1004,7 +1006,7 @@ mod boot_tests {
     /// A selector that hides what you are looking at has stopped being a selector.
     #[test]
     fn the_selected_interface_is_never_the_one_that_overflows() {
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         let mut interfaces = vec![iface("wlp11s0", "192.168.1.42/24", true)];
         for i in 0..8 {
             interfaces.push(iface(&format!("veth{i}a2b3c4"), "10.0.0.1/8", false));
@@ -1032,7 +1034,7 @@ mod boot_tests {
     /// a control with a single option.
     #[test]
     fn a_single_interface_needs_no_selector() {
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         state.network.latest = Network {
             interfaces: vec![iface("enp5s0", "192.168.1.9/24", false)],
         };
@@ -1046,7 +1048,7 @@ mod boot_tests {
     #[test]
     fn the_wheel_does_nothing_over_the_network_pane() {
         use crossterm::event::{MouseEvent, MouseEventKind};
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         crowded(&mut state);
         draw_once(&mut state);
         let before = state.network.selected.clone();
@@ -1066,7 +1068,7 @@ mod boot_tests {
     /// **The row must survive and the state must be readable.**
     #[test]
     fn boot_state_shows_dormant_interface_without_address() {
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         state.network.latest = Network {
             interfaces: vec![Interface {
                 kind: Kind::Wireless,
@@ -1107,7 +1109,7 @@ mod boot_tests {
     #[test]
     fn media_rows_fit_inside_the_left_pane() {
         use crate::sources::media::{Media, Status};
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         state.media.latest = Some(Media {
             player: "firefox".into(),
             status: Status::Playing,
@@ -1265,7 +1267,7 @@ mod boot_tests {
         use crate::sources::art::ArtCommand;
         let (tx, rx) = std::sync::mpsc::channel();
         let mut state = state_with_art();
-        state.art_tx = Some(tx);
+        state.senders.art = Some(tx);
 
         draw_into_hits(&mut state, 145, 18);
         state.place_art((145, 18));
@@ -1294,7 +1296,7 @@ mod boot_tests {
     #[test]
     fn ascii_mode_removes_the_fancy_glyphs() {
         use crate::sources::media::{Media, Status};
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         state.config.theme.nerd_font = false;
         state.media.latest = Some(Media {
             player: "firefox".into(),
@@ -1328,7 +1330,7 @@ mod boot_tests {
     #[test]
     fn pending_power_action_is_shown() {
         use crate::sources::power::PowerAction;
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         state.ui.power_running = Some(PowerAction::Suspend);
         let mut hits = HitMap::default();
         let mut terminal = Terminal::new(TestBackend::new(145, 18)).unwrap();
@@ -1351,7 +1353,7 @@ mod boot_tests {
     fn power_buttons_are_clickable_where_they_are_drawn() {
         use crate::sources::power::PowerAction;
         for nerd_font in [true, false] {
-            let mut state = AppState::new(Config::default());
+            let mut state = AppState::new(Config::default(), Senders::disconnected());
             state.config.theme.nerd_font = nerd_font;
             let theme = Theme::from_config(&state.config.theme);
             let mut hits = HitMap::default();
@@ -1398,7 +1400,7 @@ mod boot_tests {
     fn media_buttons_are_clickable_where_they_are_drawn() {
         use crate::sources::media::{Media, Status};
         for nerd_font in [true, false] {
-            let mut state = AppState::new(Config::default());
+            let mut state = AppState::new(Config::default(), Senders::disconnected());
             state.config.theme.nerd_font = nerd_font;
             let theme = Theme::from_config(&state.config.theme);
             state.media.latest = Some(Media {
@@ -1450,7 +1452,7 @@ mod boot_tests {
         let theme = Theme::default();
         let mut columns = Vec::new();
         for length_us in [265_000_000u64, 4_200_000_000] {
-            let mut state = AppState::new(Config::default());
+            let mut state = AppState::new(Config::default(), Senders::disconnected());
             state.media.latest = Some(Media {
                 player: "firefox".into(),
                 status: Status::Paused,
@@ -1495,7 +1497,7 @@ mod boot_tests {
     #[test]
     fn a_track_without_a_length_keeps_its_buttons() {
         use crate::sources::media::{Media, Status};
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         state.media.latest = Some(Media {
             player: "firefox".into(),
             status: Status::Playing,
@@ -1528,7 +1530,7 @@ mod boot_tests {
     #[test]
     fn power_buttons_are_not_clickable_while_running() {
         use crate::sources::power::PowerAction;
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         state.ui.power_running = Some(PowerAction::Suspend);
         let mut hits = HitMap::default();
         let mut terminal = Terminal::new(TestBackend::new(145, 18)).unwrap();
@@ -1557,7 +1559,7 @@ mod boot_tests {
     #[test]
     fn modal_covers_everything_underneath() {
         use crate::sources::power::PowerAction;
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         state.ui.pending_power = Some(PowerAction::PowerOff);
         let mut hits = HitMap::default();
         let mut terminal = Terminal::new(TestBackend::new(145, 18)).unwrap();
@@ -1572,7 +1574,7 @@ mod boot_tests {
     /// With no player, the row must survive and still say so.
     #[test]
     fn no_player_says_so() {
-        let state = AppState::new(Config::default());
+        let state = AppState::new(Config::default(), Senders::disconnected());
         let out = render(&state);
         assert!(out.contains("no media"), "{out}");
     }
@@ -1580,7 +1582,7 @@ mod boot_tests {
     /// With nothing at all (just after boot, before any interface appears) it still says something.
     #[test]
     fn no_interfaces_says_so() {
-        let state = AppState::new(Config::default());
+        let state = AppState::new(Config::default(), Senders::disconnected());
         let out = render(&state);
         assert!(out.contains("no active interfaces"), "{out}");
     }
@@ -1588,7 +1590,7 @@ mod boot_tests {
     /// With every source still empty (the first frame after startup) it must not panic, and the frame holds.
     #[test]
     fn first_frame_before_any_source_is_intact() {
-        let state = AppState::new(Config::default());
+        let state = AppState::new(Config::default(), Senders::disconnected());
         let out = render(&state);
         for (i, line) in out.lines().enumerate() {
             assert_eq!(line.chars().count(), 145, "line {i}");
@@ -1602,11 +1604,12 @@ mod confirm_tests {
     use super::*;
     use crate::config::Config;
     use crate::sources::power::PowerAction;
+    use crate::state::Senders;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
     fn render_modal(action: PowerAction, yes: bool) -> String {
-        let mut state = AppState::new(Config::default());
+        let mut state = AppState::new(Config::default(), Senders::disconnected());
         state.ui.pending_power = Some(action);
         state.ui.confirm_yes_focused = yes;
         let mut hits = HitMap::default();

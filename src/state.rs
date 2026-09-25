@@ -1,5 +1,7 @@
 //! The one struct holding every widget's state, and the single point that updates it.
 
+use std::sync::mpsc::Sender;
+
 use chrono::{DateTime, Local};
 use crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
@@ -13,10 +15,46 @@ use crate::sources::audio::AudioCommand;
 use crate::sources::hyprland::{HyprlandCommand, HyprlandSample};
 use crate::sources::media::MediaCommand;
 use crate::sources::network::NetworkCommand;
-use crate::sources::power::{self, PowerAction};
+use crate::sources::power::{PowerAction, PowerCommand, PowerOutcome};
 use crate::sources::sensors::SensorCommand;
 use crate::store::{AudioStore, MediaStore, NetworkStore, SensorStore, UiState, WorkspaceStore};
 use crate::ui::hit::{Action, AudioTarget, ratio_at, volume_at};
+
+/// One channel into each provider. What a provider answers comes back as an [`Event`].
+///
+/// A send that fails means the provider is gone; the state carries on without it.
+pub struct Senders {
+    pub sensors: Sender<SensorCommand>,
+    pub network: Sender<NetworkCommand>,
+    /// Volume reads and writes both.
+    pub audio: Sender<AudioCommand>,
+    /// Play, previous, next and seek.
+    pub media: Sender<MediaCommand>,
+    /// Workspace reads and switches.
+    pub hyprland: Sender<HyprlandCommand>,
+    pub power: Sender<PowerCommand>,
+    /// Where the album art goes, and which window has focus. `None` while the art is off.
+    pub art: Option<Sender<ArtCommand>>,
+}
+
+#[cfg(test)]
+impl Senders {
+    /// Channels nobody listens on: every send fails, so nothing is ever run.
+    pub fn disconnected() -> Self {
+        fn gone<C>() -> Sender<C> {
+            std::sync::mpsc::channel().0
+        }
+        Self {
+            sensors: gone(),
+            network: gone(),
+            audio: gone(),
+            media: gone(),
+            hyprland: gone(),
+            power: gone(),
+            art: None,
+        }
+    }
+}
 
 pub struct AppState {
     pub config: Config,
@@ -27,20 +65,8 @@ pub struct AppState {
     pub network: NetworkStore,
     pub media: MediaStore,
     pub ui: UiState,
-    /// The channel the delayed-execution thread reports its result on.
-    pub power_tx: Option<calloop::channel::Sender<(PowerAction, Result<(), String>)>>,
-    /// Asks the sensor provider for a read. The sample comes back as `Event::Sensors`.
-    pub sensor_tx: Option<std::sync::mpsc::Sender<SensorCommand>>,
-    /// Asks the network provider for a read. The sample comes back as `Event::Network`.
-    pub network_tx: Option<std::sync::mpsc::Sender<NetworkCommand>>,
-    /// Volume reads and writes both go here. Samples come back as `Event::Audio`.
-    pub audio_tx: Option<std::sync::mpsc::Sender<AudioCommand>>,
-    /// Play, previous, next and seek. Samples come back as `Event::Media`.
-    pub media_tx: Option<std::sync::mpsc::Sender<MediaCommand>>,
-    /// Workspace reads and switches. Samples come back as `Event::Workspaces`.
-    pub hyprland_tx: Option<std::sync::mpsc::Sender<HyprlandCommand>>,
-    /// Where the album art goes, and which window has focus. Nothing comes back.
-    pub art_tx: Option<std::sync::mpsc::Sender<ArtCommand>>,
+    /// Where commands to the providers go.
+    pub senders: Senders,
     /// The placement the art provider was last told, so an unchanged one is not sent again.
     pub art_placed: Option<Placement>,
     /// Once false, the event loop exits.
@@ -50,7 +76,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: Config) -> Self {
+    pub fn new(config: Config, senders: Senders) -> Self {
         Self {
             config,
             now: Local::now(),
@@ -60,13 +86,7 @@ impl AppState {
             network: NetworkStore::default(),
             media: MediaStore::default(),
             ui: UiState::default(),
-            power_tx: None,
-            sensor_tx: None,
-            network_tx: None,
-            audio_tx: None,
-            media_tx: None,
-            hyprland_tx: None,
-            art_tx: None,
+            senders,
             art_placed: None,
             running: true,
             dirty: true,
@@ -99,6 +119,7 @@ impl AppState {
                 self.dirty |= self.network.apply(result, history_len);
             }
             Event::Media(sample) => self.dirty |= self.media.apply(sample),
+            Event::Power(outcome) => self.on_power_result(outcome),
             Event::Refresh => {
                 self.now = Local::now();
                 self.refresh_sensors();
@@ -115,9 +136,7 @@ impl AppState {
     /// Ask for a fresh temperature read, thresholds included. The provider answers with
     /// `Event::Sensors` later.
     pub fn refresh_sensors(&mut self) {
-        if let Some(tx) = &self.sensor_tx {
-            let _ = tx.send(SensorCommand::Refresh);
-        }
+        let _ = self.senders.sensors.send(SensorCommand::Refresh);
     }
 
     /// Ask for a fresh volume read. The provider answers with `Event::Audio` later.
@@ -127,9 +146,7 @@ impl AppState {
 
     /// Hand a volume command to the provider. A burst of them collapses on the way.
     fn send_audio(&mut self, command: AudioCommand) {
-        if let Some(tx) = &self.audio_tx {
-            let _ = tx.send(command);
-        }
+        let _ = self.senders.audio.send(command);
     }
 
     fn on_input(&mut self, event: TermEvent) {
@@ -148,16 +165,12 @@ impl AppState {
 
     /// Hand a command to the Hyprland provider. Socket events collapse there, not here.
     fn send_hyprland(&mut self, command: HyprlandCommand) {
-        if let Some(tx) = &self.hyprland_tx {
-            let _ = tx.send(command);
-        }
+        let _ = self.senders.hyprland.send(command);
     }
 
     /// Ask for a fresh network read. The provider answers with `Event::Network` later.
     pub fn refresh_network(&mut self) {
-        if let Some(tx) = &self.network_tx {
-            let _ = tx.send(NetworkCommand::Refresh);
-        }
+        let _ = self.senders.network.send(NetworkCommand::Refresh);
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent) {
@@ -268,47 +281,27 @@ impl AppState {
         }
     }
 
-    /// Run the power command **on its own thread**.
-    ///
-    /// `power::run` blocks for `delay_ms`, so waiting on it here would freeze the UI.
+    /// Hand the action to the power provider, which waits `delay_ms` and runs it.
     fn run_power(&mut self, action: PowerAction) {
         if self.ui.power_running.is_some() {
             return;
         }
+        self.dirty = true;
+        // A provider that is gone would leave `power_running` stuck showing "running"
+        // and the buttons unpressable, so say so instead.
+        if self.senders.power.send(PowerCommand::Run(action)).is_err() {
+            self.ui.power_error = Some("the power thread is not running".to_string());
+            return;
+        }
         self.ui.power_running = Some(action);
         self.ui.power_error = None;
-        self.dirty = true;
-
-        let config = self.config.power.clone();
-        let commands = self.config.commands.clone();
-        let Some(tx) = self.power_tx.clone() else {
-            // No channel means a unit test; resolve it in place without the delay.
-            if let Err(message) = power::run_now(action, &config, &commands) {
-                self.ui.power_error = Some(message);
-            }
-            self.ui.power_running = None;
-            return;
-        };
-        // If the thread cannot start, put `power_running` back.
-        // Swallowing the error would leave it stuck showing "running" and unpressable.
-        if let Err(err) = std::thread::Builder::new()
-            .name("pippipit-power".into())
-            .spawn(move || {
-                let result = power::run(action, &config, &commands);
-                let _ = tx.send((action, result));
-            })
-        {
-            self.ui.power_running = None;
-            self.ui.power_error = Some(format!("failed to start power thread: {err}"));
-        }
     }
 
-    /// Receive the result of the delayed execution.
-    pub fn on_power_result(&mut self, action: PowerAction, result: Result<(), String>) {
-        if self.ui.power_running == Some(action) {
+    fn on_power_result(&mut self, outcome: PowerOutcome) {
+        if self.ui.power_running == Some(outcome.action) {
             self.ui.power_running = None;
         }
-        if let Err(message) = result {
+        if let Err(message) = outcome.result {
             self.ui.power_error = Some(message);
         }
         self.dirty = true;
@@ -350,9 +343,7 @@ impl AppState {
 
     /// Hand a transport command to the media provider. Failures come back as samples.
     fn send_media(&mut self, command: MediaCommand) {
-        if let Some(tx) = &self.media_tx {
-            let _ = tx.send(command);
-        }
+        let _ = self.senders.media.send(command);
     }
 
     /// Tell the art provider where the art goes after a draw, if that changed.
@@ -383,7 +374,7 @@ impl AppState {
     }
 
     fn send_art(&mut self, command: ArtCommand) {
-        if let Some(tx) = &self.art_tx {
+        if let Some(tx) = &self.senders.art {
             let _ = tx.send(command);
         }
     }
@@ -434,7 +425,7 @@ mod tests {
     use crossterm::event::{KeyEventKind, KeyEventState};
 
     fn state() -> AppState {
-        AppState::new(Config::default())
+        AppState::new(Config::default(), Senders::disconnected())
     }
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -563,16 +554,48 @@ mod tests {
     #[test]
     fn confirming_twice_only_runs_once() {
         let mut s = state();
-        // Use a command that fails, so the test does not actually suspend.
-        s.config.power.suspend = vec!["pippipit-no-such-command".into()];
-        s.config.power.delay_ms = 0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.senders.power = tx;
         s.request_power(PowerAction::Suspend);
         s.confirm_power(true);
-        // The first attempt errors out and power_running is already cleared.
-        assert!(s.ui.power_error.is_some());
+        assert_eq!(s.ui.power_running, Some(PowerAction::Suspend));
         // The modal is closed, so the second confirm does nothing.
         s.confirm_power(true);
         assert_eq!(s.ui.pending_power, None);
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert!(
+            matches!(sent.as_slice(), [PowerCommand::Run(PowerAction::Suspend)]),
+            "sent {} commands",
+            sent.len()
+        );
+    }
+
+    /// The buttons come back once the action has run, with its error if it had one.
+    #[test]
+    fn the_outcome_frees_the_buttons_and_shows_the_error() {
+        let mut s = state();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        s.senders.power = tx;
+        s.request_power(PowerAction::ScreenOff);
+        assert_eq!(s.ui.power_running, Some(PowerAction::ScreenOff));
+        s.reduce(Event::Power(PowerOutcome {
+            action: PowerAction::ScreenOff,
+            result: Err("hyprctl: no such command".into()),
+        }));
+        assert_eq!(s.ui.power_running, None);
+        assert_eq!(
+            s.ui.power_error.as_deref(),
+            Some("hyprctl: no such command")
+        );
+    }
+
+    /// With the provider gone, a press says so rather than showing "running" forever.
+    #[test]
+    fn a_missing_power_thread_is_reported() {
+        let mut s = state();
+        s.request_power(PowerAction::ScreenOff);
+        assert_eq!(s.ui.power_running, None);
+        assert!(s.ui.power_error.is_some());
     }
 
     /// Outside the modal there are only four keys; volume and workspace keys do not
