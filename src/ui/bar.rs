@@ -9,6 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use crate::config::BarKind;
 use crate::sources::media::Status;
 use crate::state::AppState;
 use crate::util::text::{truncate, width};
@@ -97,8 +98,8 @@ fn segments(state: &AppState, theme: &Theme) -> Vec<Segment> {
     if let Some(spans) = volume_spans(state, &theme.part(Part::Audio)) {
         out.push(Segment::new(priority::AUDIO, spans));
     }
-    if let Some(spans) = sensor_spans(state, &theme.part(Part::Sensors)) {
-        out.push(Segment::new(priority::SENSORS, spans));
+    if let Some(spans) = system_spans(state, &theme.part(Part::System)) {
+        out.push(Segment::new(priority::SYSTEM, spans));
     }
     if let Some(spans) = network_spans(state, &theme.part(Part::Network)) {
         out.push(Segment::new(priority::NETWORK, spans));
@@ -191,29 +192,33 @@ fn volume_spans(state: &AppState, theme: &Theme) -> Option<Vec<Span<'static>>> {
     )])
 }
 
-/// The two readings the panel would draw a trend for, which are the two worth watching.
-fn sensor_spans(state: &AppState, theme: &Theme) -> Option<Vec<Span<'static>>> {
-    let mut spans = Vec::new();
-    let mut seen: Option<&str> = None;
-    for reading in &state.sensors.latest {
-        let first = seen != Some(reading.group.as_str());
-        if !state
-            .config
-            .sensors
-            .wants_sparkline(&reading.group, &reading.key, first)
-        {
-            continue;
+/// The CPU and GPU load, if they have bars, and the temperatures that have trends:
+/// the readings the panel puts first.
+fn system_spans(state: &AppState, theme: &Theme) -> Option<Vec<Span<'static>>> {
+    let system = &state.config.system;
+    let mut items: Vec<String> = Vec::new();
+    for kind in &system.bars {
+        let percent = match kind {
+            BarKind::Cpu => state.load.cpu,
+            BarKind::Gpu => state.load.gpu.and_then(|g| g.busy),
+            BarKind::Mem | BarKind::Vram => continue,
+        };
+        let name = if *kind == BarKind::Cpu { "CPU" } else { "GPU" };
+        if let Some(percent) = percent {
+            items.push(format!("{name} {percent}%"));
         }
-        seen = Some(&reading.group);
-        if !spans.is_empty() {
-            spans.push(Span::raw("  "));
-        }
-        spans.push(Span::styled(
-            format!("{} {:.0}°C", reading.group, reading.celsius),
-            Style::default().fg(theme.text),
-        ));
     }
-    (!spans.is_empty()).then_some(spans)
+    for key in &system.trend {
+        if let Some(reading) = state.sensors.latest.iter().find(|r| &r.key == key) {
+            items.push(format!("{} {:.0}°C", reading.name, reading.celsius));
+        }
+    }
+    (!items.is_empty()).then(|| {
+        vec![Span::styled(
+            items.join("  "),
+            Style::default().fg(theme.text),
+        )]
+    })
 }
 
 fn network_spans(state: &AppState, theme: &Theme) -> Option<Vec<Span<'static>>> {

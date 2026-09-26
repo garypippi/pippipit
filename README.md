@@ -8,6 +8,7 @@ A desktop TUI dashboard built for me.
 pippipit [OPTIONS]
   -c, --config <PATH>   config file (default: $XDG_CONFIG_HOME/pippipit/config.toml)
       --no-mouse        do not capture the mouse
+      --list-sensors    list what [system] can show on this machine, and exit
   -h, --help
   -V, --version
 ```
@@ -43,9 +44,10 @@ layout = "auto"   # auto | 2-pane | 2-pane-narrow | 1-pane | bar
 [workspaces]
 count = 8
 
-[sensors]
-opt_in = ["mt7921*"]   # read a Wi-Fi chip too, which is left alone by default
-hide   = ["asusec/Motherboard"]   # never show this reading
+[system]                 # empty by default; see pippipit --list-sensors
+bars  = ["cpu", "gpu", "mem", "vram"]
+trend = ["k10temp/Tctl", "amdgpu/junction"]
+temps = ["nvme/Composite", "asusec/VRM"]
 
 [audio]
 step       = 1
@@ -60,6 +62,6 @@ accent    = "cyan"
 nerd_font = true
 frame     = "full"   # full | top
 
-[theme.clock]         # also workspaces, audio, media, sensors, network, power
+[theme.clock]         # also workspaces, audio, media, system, network, power
 accent = "#ebcb8b"
 ```

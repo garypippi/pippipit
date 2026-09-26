@@ -10,8 +10,8 @@
 
 [general]
 tick_ms         = 1000   # clock update interval
-sensor_tick_ms  = 5000   # temperature and load interval (each reads /sys and /proc on a
-                         # thread of its own); the CPU bar is the share over this interval
+system_tick_ms  = 5000   # [system] interval (reads /sys and /proc on threads of their
+                         # own); the CPU bar is the share over this interval
 network_tick_ms = 5000   # network interval (spawns ip / wpa_cli)
 history_len     = 60     # samples kept for the sparklines
                          # this is also the ceiling on how wide one can draw: the
@@ -56,78 +56,53 @@ count = 8
 # {id} becomes the workspace id. The default is upstream Hyprland's syntax.
 switch = "workspace {id}"
 
-# The system panel: load bars for CPU, memory, GPU and VRAM on top, then the
-# temperatures. The GPU bars need an amdgpu card; without one they are left out.
-[sensors]
-max       = 12    # anything past this is left out
-hide_zero = true  # hide anything reporting exactly 0.0°C (such as an unconnected header)
+# The system panel: load bars, then temperatures with a sparkline, then the other
+# temperatures in a row. It shows what is listed here, in this order, and nothing is
+# read that is not listed. Nothing is listed by default.
+#
+# `pippipit --list-sensors` prints what this machine has: the bars, and every
+# temperature by key with its current reading and thresholds.
+[system]
+# Two to a row: cpu, mem, and on an amdgpu card gpu (load) and vram.
+bars  = []
+# Temperatures by "<hwmon name>/<temp label>" key. The key is not a path: the hwmon
+# numbers change from boot to boot, so a path must never be written here.
+#
+# Each listed sensor is read every system_tick_ms, and some reads are not free: an
+# mt7921* read wakes the Wi-Fi radio out of power saving and can take up to 3 s, and
+# an iwlwifi* read is a command to the firmware. Leave those out unless they are
+# worth it.
+trend = []    # a row each, with a sparkline
+temps = []    # packed into rows below the trends
 
-# Readings never shown, by "<hwmon>/<label>" key (a trailing * matches by prefix),
-# e.g. hide = ["asusec/Motherboard", "amdgpu/edge"]
-hide = []
-
-# Threshold fallbacks. A sensor with _crit / _max in sysfs uses those instead.
-# Resolution order: an explicit [[sensors.entry]] > sysfs _crit/_max > _crit*0.85 > here
+# Thresholds for a sensor with none in sysfs.
+# Resolution order: [system.thresholds] > sysfs _crit/_max > _crit*0.85 > here
 warn = 75
 crit = 90
 
-# What gets a sparkline.
-# A "<hwmon>/<label>" key picks exactly that row. A group name picks only the FIRST
-# row of the group - the one carrying the heading - so a group of three sensors gets
-# one trend, not three. Write the key instead to pin it elsewhere, e.g.
-# sparkline = ["CPU", "amdgpu/junction"] to watch the GPU hotspot rather than the edge.
-sparkline = ["CPU", "GPU"]
-
-# The order the groups appear in. A group not listed here goes last.
-group_order = ["CPU", "GPU", "WiFi", "NVMe", "MB"]
-
-# Chips whose every read does real work in the hardware are not read unless named here,
-# by hwmon chip name (a trailing * matches by prefix). Built in are the Wi-Fi chips:
-# an mt7921* read wakes the radio out of power saving and can take up to 3 s, and an
-# iwlwifi* read is a command to the firmware. Name one to see its temperature, say
-# while chasing a Wi-Fi problem: opt_in = ["mt7921*"]
-opt_in = []
-
-# Overrides mapping a sensor key to the label shown for it, taking priority over the
-# built-in table. A trailing * matches by prefix.
-# Built in: k10temp/Tctl -> Package, k10temp/Tccd* -> Die, coretemp/Package* -> Package,
-#           amdgpu/edge -> Edge, amdgpu/junction -> Hotspot, amdgpu/mem -> VRAM,
-#           nvme/Composite -> Drive, mt7921*/iwlwifi* -> Adapter
-# Anything the table does not know keeps the raw sysfs label: a guess that renames a
-# sensor into something it is not is worse than the raw name.
-# The KEY stays raw either way - it is what entry / sparkline / label_map all match on.
-# [sensors.label_map]
-# "amdgpu/junction" = "Die"
-# "nvme/Sensor*"    = "Drive"
-
-# Overrides mapping an hwmon chip name to a group name, taking priority over the
-# built-in table.
-# Built in: k10temp/coretemp/zenpower -> CPU, amdgpu/nouveau/i915 -> GPU,
-#           nvme -> NVMe, asusec/asus_ec_sensors/nct6775 -> MB,
-#           mt7921*/iwlwifi* -> WiFi, anything else keeps its chip name
+# A panel for a Ryzen, an amdgpu card, an NVMe drive and an ASUS board:
 #
-# A trailing * matches by prefix. An exact match wins over a prefix match, and
-# between two prefixes the longer one wins.
+#   bars  = ["cpu", "gpu", "mem", "vram"]
+#   trend = ["k10temp/Tctl", "amdgpu/junction"]
+#   temps = ["nvme/Composite", "asusec/VRM", "amdgpu/mem"]
 #
-# [sensors.group_map]
-# "nct6799" = "MB"
-# "acpitz*" = "System"
+#   CPU    3% ██░░░░░░░░░░░░░░         GPU   45% ███████░░░░░░░░░
+#   MEM  14.2 ███▍░░░░░░░░░░░░ 62G     VRAM  9.1 █████████░░░░░░░ 16G
+#   CPU   51°C  ▃▃▄▅▅▄▃▃▃▄▅▆▆▅▄▃
+#   GPU   55°C  ▂▂▂▂▃▅▇▇▇▆▅▃▂▂▂▂
+#   NVMe 33°C   MB VRM 43°C   VRAM 63°C
 
-# Explicit order, labels and thresholds.
-# Leave the section out entirely to scan automatically and sort by group_order.
-#
-# The key is "<hwmon name>/<temp label>", not a path: the hwmon numbers change
-# from boot to boot, so a path must never be written here.
-#
-# An empty label or group is left out, with its space: label = "" shows "CPU 52°C",
-# and group = "" with the label VRAM shows "VRAM 63°C".
-#
-# [[sensors.entry]]
-# key   = "k10temp/Tctl"
-# group = "CPU"
-# label = "Tctl"
-# warn  = 85
-# crit  = 95
+# The name shown for a key, over the built-in one. Built in, a reading that stands
+# for its part takes the part's name - k10temp/Tctl, coretemp/Package*, zenpower/Tdie
+# -> CPU, amdgpu/junction -> GPU, amdgpu/edge -> GPU Edge, amdgpu/mem -> VRAM,
+# nvme/Composite -> NVMe - and anything else is its chip's kind and its sysfs label
+# (asusec/VRM -> MB VRM).
+[system.names]
+# "asusec/VRM" = "VRM"
+
+# Thresholds for a key, over what sysfs says.
+[system.thresholds]
+# "nvme/Composite" = { warn = 60, crit = 70 }
 
 [mpris]
 # The players to target. Empty means automatic detection.
@@ -246,7 +221,7 @@ nerd_font = true
 frame = "full"
 
 # Colours for one block, each falling back to the [theme] value above.
-# Blocks: clock (with the date), workspaces, audio, media, sensors, network, power.
+# Blocks: clock (with the date), workspaces, audio, media, system, network, power.
 # Keys: accent, text, dim, warn, crit, sparkline. border stays shared, since the
 # frame belongs to every block. Setting a block's accent recolours its trend too,
 # unless a sparkline colour is set here or in [theme].
@@ -254,5 +229,5 @@ frame = "full"
 # [theme.clock]
 # accent = "#ebcb8b"
 #
-# [theme.sensors]
+# [theme.system]
 # sparkline = "#bf616a"

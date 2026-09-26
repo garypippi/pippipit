@@ -18,7 +18,7 @@ use super::draw::{separator, set, write_str};
 use super::hit::{Action, HitMap};
 use super::slot::{self, DrawCtx, Measure, Slot};
 use super::theme::{Part, Theme};
-use super::{Mode, audio, clock, media, network, power, sensors, workspaces};
+use super::{Mode, audio, clock, media, network, power, system, workspaces};
 
 /// The margin every pane keeps on the left, shared by the clock, the map, the mute
 /// buttons, the track title and the power row.
@@ -222,7 +222,7 @@ pub fn draw_two_pane(
 ///
 /// The border carries no headings: a program name or a `System` label in accent +
 /// bold would say nothing and still be the first thing the eye lands on, where
-/// `sensors.rs` keeps its own headings in `theme.dim`.
+/// `system.rs` keeps its own names in `theme.dim`.
 ///
 /// The date starts on the clock's left edge one row below - the frame's left column,
 /// where there is one, plus the pane's indent - with the space before it one column
@@ -438,10 +438,10 @@ const ART_ROWS: u16 = 5;
 fn draw_right(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme, hits: &mut HitMap) {
     let mut flow = Flow::new(theme, area);
     flow.blank();
-    flow.place(&sensors::SensorSlot {
+    flow.place(&system::SystemSlot {
         sensors: &state.sensors,
         load: &state.load,
-        config: &state.config.sensors,
+        config: &state.config.system,
         history_len: state.config.general.history_len,
     });
     flow.pad_to_separator(RIGHT_SEPARATOR_ROW);
@@ -503,10 +503,10 @@ pub fn draw_one_pane(
     let audio_block = audio::AudioSlot {
         audio: &state.audio,
     };
-    let sensors_block = sensors::SensorSlot {
+    let system_block = system::SystemSlot {
         sensors: &state.sensors,
         load: &state.load,
-        config: &state.config.sensors,
+        config: &state.config.system,
         history_len: state.config.general.history_len,
     };
     let network_block = network::NetworkSlot {
@@ -531,7 +531,7 @@ pub fn draw_one_pane(
         (&workspaces, INDENT),
         (&audio_block, 0),
         (&media_block, 0),
-        (&sensors_block, 0),
+        (&system_block, 0),
         (&network_block, 0),
     ];
     let mut measures = vec![clock_rows];

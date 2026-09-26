@@ -14,8 +14,8 @@ pub mod meter;
 pub mod network;
 pub mod pane;
 pub mod power;
-pub mod sensors;
 pub mod slot;
+pub mod system;
 pub mod theme;
 pub mod workspaces;
 
@@ -234,25 +234,33 @@ mod tests {
             ],
         };
 
-        let reading = |group: &str, label: &str, celsius: f32| Reading {
-            key: format!("{group}/{label}"),
-            group: group.into(),
-            label: label.into(),
+        let reading = |key: &str, name: &str, celsius: f32| Reading {
+            key: key.into(),
+            name: name.into(),
             celsius,
             warn: 75.0,
             crit: 90.0,
         };
         state.sensors.latest = vec![
-            reading("CPU", "Tctl", 40.0),
-            reading("GPU", "edge", 45.0),
-            reading("GPU", "junction", 59.0),
-            reading("GPU", "mem", 67.0),
-            reading("WiFi", "wifi", 52.0),
-            reading("NVMe", "Composite", 35.0),
-            reading("MB", "CPU", 45.0),
-            reading("MB", "Motherboard", 37.0),
-            reading("MB", "VRM", 46.0),
+            reading("k10temp/Tctl", "CPU", 40.0),
+            reading("amdgpu/junction", "GPU", 59.0),
+            reading("nvme/Composite", "NVMe", 35.0),
+            reading("asusec/VRM", "VRM", 46.0),
+            reading("amdgpu/mem", "VRAM", 67.0),
         ];
+        state.config.system = crate::config::SystemConfig {
+            bars: {
+                use crate::config::BarKind::*;
+                vec![Cpu, Gpu, Mem, Vram]
+            },
+            trend: vec!["k10temp/Tctl".into(), "amdgpu/junction".into()],
+            temps: vec![
+                "nvme/Composite".into(),
+                "asusec/VRM".into(),
+                "amdgpu/mem".into(),
+            ],
+            ..Default::default()
+        };
         for r in &state.sensors.latest {
             let ring = state
                 .sensors
@@ -632,8 +640,7 @@ mod tests {
 
     /// The single stacked pane, on a terminal too narrow for two.
     ///
-    /// Everything the two panes draw is here, in reading order, with the temperatures
-    /// down to one column. Eyeball it with `cargo test -- --nocapture renders_one_pane`.
+    /// Everything the two panes draw is here, in reading order. Eyeball it with `cargo test -- --nocapture renders_one_pane`.
     #[test]
     fn renders_one_pane() {
         let mut state = sample_state();
@@ -652,7 +659,7 @@ mod tests {
         assert!(out.contains("16:26:31"), "the clock");
         assert!(out.contains("Speakers"), "the output device");
         assert!(out.contains("Sample Track"), "the track");
-        assert!(out.contains("Tctl"), "the readings");
+        assert!(out.contains("NVMe 35°C"), "the readings");
         assert!(out.contains("192.168"), "the address");
         assert!(
             out.contains(
@@ -732,16 +739,26 @@ mod tests {
     #[test]
     #[ignore = "reads live sources; its output describes this machine"]
     fn dump_live_render() {
-        let mut state = AppState::new(Config::default(), Senders::disconnected());
+        use crate::config::BarKind;
+        let mut config = Config::default();
+        // Everything this machine has, since the default lists nothing.
+        config.system.bars = vec![BarKind::Cpu, BarKind::Gpu, BarKind::Mem, BarKind::Vram];
+        config.system.temps = crate::sources::sensors::list(&config.system)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.key)
+            .collect();
+        let mut state = AppState::new(config, Senders::disconnected());
         let readings = crate::sources::sensors::Scanner::system()
-            .read(&state.config.sensors)
+            .read(&state.config.system)
             .map_err(|e| e.to_string());
         state.reduce(crate::event::Event::Sensors(readings));
         // The CPU share needs two samples with some time between them.
+        let bars = state.config.system.bars.clone();
         let mut load = crate::sources::load::Reader::system();
-        state.reduce(crate::event::Event::Load(load.read()));
+        state.reduce(crate::event::Event::Load(load.read(&bars)));
         std::thread::sleep(std::time::Duration::from_millis(250));
-        state.reduce(crate::event::Event::Load(load.read()));
+        state.reduce(crate::event::Event::Load(load.read(&bars)));
         state.refresh_audio();
         state.refresh_workspaces();
         state.refresh_network();

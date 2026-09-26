@@ -42,6 +42,7 @@ type Tui = Terminal<CrosstermBackend<Stdout>>;
 struct Cli {
     config: Option<std::path::PathBuf>,
     no_mouse: bool,
+    list_sensors: bool,
 }
 
 const USAGE: &str = "\
@@ -55,6 +56,7 @@ OPTIONS:
                           $XDG_CONFIG_HOME/pippipit/config.toml
         --no-mouse        Do not capture the mouse
                           (keeps the terminal's own text selection working)
+        --list-sensors    List what [system] can show on this machine, and exit
     -h, --help            Show this help
     -V, --version         Show the version
 
@@ -71,6 +73,7 @@ fn parse_args() -> Result<Option<Cli>> {
     let mut cli = Cli {
         config: None,
         no_mouse: false,
+        list_sensors: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -84,6 +87,7 @@ fn parse_args() -> Result<Option<Cli>> {
                 return Ok(None);
             }
             "--no-mouse" => cli.no_mouse = true,
+            "--list-sensors" => cli.list_sensors = true,
             "-c" | "--config" => {
                 let path = args
                     .next()
@@ -96,6 +100,71 @@ fn parse_args() -> Result<Option<Cli>> {
     Ok(Some(cli))
 }
 
+/// Print every bar and temperature this machine can show, and which of them the config
+/// already lists. Every temperature is read once.
+fn list_sensors(system: &config::SystemConfig) -> Result<()> {
+    use sources::load::Reader;
+
+    let gpu = Reader::system()
+        .read(&[config::BarKind::Vram])
+        .gpu
+        .is_some();
+    let bars = if gpu {
+        "cpu mem gpu vram"
+    } else {
+        "cpu mem (no amdgpu card: no gpu, vram)"
+    };
+    println!("bars: {bars}\n");
+
+    let sensors = sources::sensors::list(system).context("failed to read /sys/class/hwmon")?;
+    let key_width = sensors
+        .iter()
+        .map(|s| s.key.len())
+        .chain(["KEY".len()])
+        .max()
+        .unwrap_or(0);
+    let name_width = sensors
+        .iter()
+        .map(|s| s.name.len())
+        .chain(["NAME".len()])
+        .max()
+        .unwrap_or(0);
+    println!(
+        "{:<key_width$}  {:<name_width$}  {:>5}  {:>5}  {:>5}  LISTED",
+        "KEY", "NAME", "NOW", "WARN", "CRIT"
+    );
+    for sensor in &sensors {
+        let listed = if system.trend.contains(&sensor.key) {
+            "trend"
+        } else if system.temps.contains(&sensor.key) {
+            "temps"
+        } else {
+            ""
+        };
+        let readings = match &sensor.reading {
+            Some(r) => format!(
+                "{:>5}  {:>5.0}  {:>5.0}",
+                format!("{:.0}°C", r.celsius),
+                r.warn,
+                r.crit
+            ),
+            None => format!("{:<19}", "unreadable"),
+        };
+        let line = format!(
+            "{:<key_width$}  {:<name_width$}  {readings}  {listed}",
+            sensor.key, sensor.name
+        );
+        println!("{}", line.trim_end());
+    }
+    println!(
+        "\nEvery sensor listed under [system] is read every system_tick_ms, and some reads\n\
+         are not free: an mt7921* read wakes the Wi-Fi radio out of power saving and can take\n\
+         up to 3 s, and an iwlwifi* read is a command to the firmware. List those only if\n\
+         they are worth it."
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let Some(cli) = parse_args()? else {
         return Ok(());
@@ -106,6 +175,9 @@ fn main() -> Result<()> {
     };
     if cli.no_mouse {
         config.input.mouse = false;
+    }
+    if cli.list_sensors {
+        return list_sensors(&config.system);
     }
 
     // Block the signals the panel listens for, before anything else spawns a thread.
@@ -239,6 +311,8 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
         .map_err(|err| anyhow::anyhow!("failed to insert signal source: {err}"))?;
 
     let network_tick = Duration::from_millis(config.general.network_tick_ms.max(500));
+    // The load bars and the temperatures are one panel, so they are read together.
+    let system_tick = Duration::from_millis(config.general.system_tick_ms.max(200));
 
     // Each provider runs on its own thread and opens with a read of its own, except the
     // workspaces, which are asked for below, and power, which waits to be pressed.
@@ -249,8 +323,8 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
             "sensor",
             |tx| {
                 sources::sensors::SensorProvider {
-                    config: config.sensors.clone(),
-                    tick: Duration::from_millis(config.general.sensor_tick_ms.max(200)),
+                    config: config.system.clone(),
+                    tick: system_tick,
                     scanner: sources::sensors::Scanner::system(),
                 }
                 .spawn(tx)
@@ -262,7 +336,8 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
             "load",
             |tx| {
                 sources::load::LoadProvider {
-                    tick: Duration::from_millis(config.general.sensor_tick_ms.max(200)),
+                    bars: config.system.bars.clone(),
+                    tick: system_tick,
                     reader: sources::load::Reader::system(),
                 }
                 .spawn(tx)

@@ -15,7 +15,7 @@ pub enum Part {
     Workspaces,
     Audio,
     Media,
-    Sensors,
+    System,
     Network,
     Power,
 }
@@ -93,7 +93,7 @@ impl Theme {
                 &config.workspaces,
                 &config.audio,
                 &config.media,
-                &config.sensors,
+                &config.system,
                 &config.network,
                 &config.power,
             ]
@@ -425,7 +425,7 @@ mod tests {
     #[test]
     fn the_sparkline_falls_back_through_the_accents() {
         let mut cfg = ThemeConfig {
-            sensors: PartColors {
+            system: PartColors {
                 accent: colour("green"),
                 ..PartColors::default()
             },
@@ -433,17 +433,17 @@ mod tests {
         };
         let theme = Theme::from_config(&cfg);
         assert_eq!(theme.sparkline, Color::Cyan, "unset follows the accent");
-        assert_eq!(theme.part(Part::Sensors).sparkline, Color::Green);
+        assert_eq!(theme.part(Part::System).sparkline, Color::Green);
 
         cfg.sparkline = colour("blue");
         let theme = Theme::from_config(&cfg);
-        assert_eq!(theme.part(Part::Sensors).sparkline, Color::Blue);
+        assert_eq!(theme.part(Part::System).sparkline, Color::Blue);
         assert_eq!(theme.part(Part::Network).sparkline, Color::Blue);
 
         cfg.network.sparkline = colour("red");
         let theme = Theme::from_config(&cfg);
         assert_eq!(theme.part(Part::Network).sparkline, Color::Red);
-        assert_eq!(theme.part(Part::Sensors).sparkline, Color::Blue);
+        assert_eq!(theme.part(Part::System).sparkline, Color::Blue);
     }
 
     /// A broken colour in a block's section falls back to the shared one, not to the

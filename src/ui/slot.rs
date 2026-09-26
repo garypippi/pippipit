@@ -77,7 +77,7 @@ pub mod priority {
     pub const CLOCK: u8 = 70;
     pub const WORKSPACES: u8 = 60;
     pub const AUDIO: u8 = 50;
-    pub const SENSORS: u8 = 40;
+    pub const SYSTEM: u8 = 40;
     pub const NETWORK: u8 = 30;
     pub const MEDIA: u8 = 20;
     pub const POWER: u8 = 10;
@@ -153,7 +153,7 @@ mod tests {
     fn the_lowest_priority_shrinks_first() {
         let want = [
             measure(1, 1, priority::CLOCK),
-            measure(1, 4, priority::SENSORS),
+            measure(1, 4, priority::SYSTEM),
             measure(1, 5, priority::NETWORK),
         ];
         assert_eq!(allocate(&want, 8), vec![1, 4, 3], "network gives up two");

@@ -11,7 +11,7 @@ pub struct Config {
     pub general: General,
     pub clock: Clock,
     pub workspaces: WorkspacesConfig,
-    pub sensors: SensorsConfig,
+    pub system: SystemConfig,
     pub audio: AudioConfig,
     pub signals: SignalsConfig,
     pub power: PowerConfig,
@@ -28,8 +28,8 @@ pub struct Config {
 pub struct General {
     /// How often the periodic updates (the clock and friends) run.
     pub tick_ms: u64,
-    /// How often temperatures are read; slower than the clock is fine.
-    pub sensor_tick_ms: u64,
+    /// How often the load and the temperatures are read; slower than the clock is fine.
+    pub system_tick_ms: u64,
     /// How often the network is read. It spawns `ip` and `wpa_cli`, so it stays below the temperature rate.
     pub network_tick_ms: u64,
     /// How many samples the sparklines keep.
@@ -114,92 +114,73 @@ pub enum ClockStyle {
     Plain,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct SensorsConfig {
-    /// The most that are shown; the rest are left out.
-    pub max: usize,
-    /// Readings never shown, by key; a trailing `*` matches by prefix.
-    pub hide: Vec<String>,
-    /// Hide anything reporting exactly 0.0°C, which is what an unconnected sensor header reports.
-    pub hide_zero: bool,
-    /// The fallback for sensors with no threshold in sysfs.
-    pub warn: f32,
-    pub crit: f32,
-    /// What gets a sparkline.
-    ///
-    /// A **key** picks exactly that reading. A **group name** picks only the first
-    /// reading in the group - the row that carries the heading - so a group of three
-    /// gets one trend, not three. Watching every row of a group is what turned the
-    /// pane into a wall of blocks; the trend is there for CPU and GPU only.
-    pub sparkline: Vec<String>,
-    /// Explicit order, labels and thresholds. Empty means the automatic scan order.
-    pub entry: Vec<SensorEntry>,
-    /// Overrides mapping an hwmon chip name to a group name, taking priority over the built-in table.
-    ///
-    /// A trailing `*` matches by prefix (`"mt7921*" = "WiFi"`).
-    /// For chips the built-in table does not know, or for calling them something else.
-    pub group_map: BTreeMap<String, String>,
-    /// The order the groups appear in. A group not listed here goes last.
-    pub group_order: Vec<String>,
-    /// Chips whose every read costs the hardware something, read anyway.
-    ///
-    /// They are left unread unless named here, by hwmon chip name; a trailing `*`
-    /// matches by prefix. Which chips those are is built in: see `COSTLY` in the
-    /// sensor source.
-    pub opt_in: Vec<String>,
-    /// Overrides mapping a sensor key to the label shown for it, taking priority over
-    /// the built-in table.
-    ///
-    /// A trailing `*` matches by prefix (`"nvme/Sensor*" = "Drive"`).
-    /// The **key** stays the raw `<chip>/<sysfs label>` - it is the stable identifier
-    /// the rest of the config is written against - and only the display name changes.
-    pub label_map: BTreeMap<String, String>,
+/// A load bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BarKind {
+    Cpu,
+    Mem,
+    Gpu,
+    Vram,
 }
 
+/// The system panel: what it shows is exactly what is listed, and nothing is read that
+/// is not. An empty panel is the default, since which sensors a machine has and which
+/// of them are worth watching cannot be known here.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SystemConfig {
+    /// The load bars, two to a row.
+    pub bars: Vec<BarKind>,
+    /// Temperatures that get a row with a sparkline, by `<hwmon name>/<temp label>` key.
+    pub trend: Vec<String>,
+    /// Temperatures packed into rows below the trends, by key.
+    pub temps: Vec<String>,
+    /// The thresholds for a sensor with none in sysfs.
+    pub warn: f32,
+    pub crit: f32,
+    /// The name shown for a key, over the built-in one.
+    pub names: BTreeMap<String, String>,
+    /// Thresholds for a key, over what sysfs says.
+    pub thresholds: BTreeMap<String, Thresholds>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SensorEntry {
-    /// `<hwmon name>/<temp label>`. Not a path, so it survives the per-boot renumbering.
-    pub key: String,
-    #[serde(default)]
-    pub group: Option<String>,
-    #[serde(default)]
-    pub label: Option<String>,
-    #[serde(default)]
+pub struct Thresholds {
     pub warn: Option<f32>,
-    #[serde(default)]
     pub crit: Option<f32>,
 }
 
-impl Default for SensorsConfig {
+impl Default for SystemConfig {
     fn default() -> Self {
         Self {
-            max: 12,
-            hide: Vec::new(),
-            hide_zero: true,
+            bars: Vec::new(),
+            trend: Vec::new(),
+            temps: Vec::new(),
             warn: 75.0,
             crit: 90.0,
-            sparkline: vec!["CPU".to_string(), "GPU".to_string()],
-            entry: Vec::new(),
-            group_map: BTreeMap::new(),
-            group_order: ["CPU", "GPU", "WiFi", "NVMe", "MB"]
-                .iter()
-                .map(|g| g.to_string())
-                .collect(),
-            label_map: BTreeMap::new(),
-            opt_in: Vec::new(),
+            names: BTreeMap::new(),
+            thresholds: BTreeMap::new(),
         }
     }
 }
 
-impl SensorsConfig {
-    /// Whether this reading gets a sparkline.
-    /// `first_in_group` is what stops a group name from matching every row it covers.
-    pub fn wants_sparkline(&self, group: &str, key: &str, first_in_group: bool) -> bool {
-        self.sparkline
-            .iter()
-            .any(|s| s == key || (first_in_group && s == group))
+impl SystemConfig {
+    /// Every key the panel shows, trends first, each once.
+    pub fn keys(&self) -> Vec<&str> {
+        let mut keys: Vec<&str> = Vec::new();
+        for key in self.trend.iter().chain(&self.temps) {
+            if !keys.contains(&key.as_str()) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// Whether anything at all is configured.
+    pub fn is_empty(&self) -> bool {
+        self.bars.is_empty() && self.trend.is_empty() && self.temps.is_empty()
     }
 }
 
@@ -513,7 +494,7 @@ pub struct ThemeConfig {
     pub workspaces: PartColors,
     pub audio: PartColors,
     pub media: PartColors,
-    pub sensors: PartColors,
+    pub system: PartColors,
     pub network: PartColors,
     pub power: PartColors,
 }
@@ -548,7 +529,7 @@ impl Default for ThemeConfig {
             workspaces: PartColors::default(),
             audio: PartColors::default(),
             media: PartColors::default(),
-            sensors: PartColors::default(),
+            system: PartColors::default(),
             network: PartColors::default(),
             power: PartColors::default(),
         }
@@ -604,7 +585,7 @@ impl Default for General {
     fn default() -> Self {
         Self {
             tick_ms: 1000,
-            sensor_tick_ms: 5000,
+            system_tick_ms: 5000,
             network_tick_ms: 5000,
             history_len: 60,
             layout: LayoutSetting::Auto,
@@ -681,30 +662,35 @@ impl Config {
 #[cfg(test)]
 mod tests {
 
-    /// A group of three sensors must get one trend, not three: watching every row of
-    /// the GPU turned that corner of the pane into a wall of blocks.
+    /// A key listed as a trend and again in `temps` is read and shown once.
     #[test]
-    fn a_group_name_gives_the_group_a_single_sparkline() {
-        let c = SensorsConfig::default();
-        assert!(
-            c.wants_sparkline("GPU", "amdgpu/edge", true),
-            "the heading row"
-        );
-        assert!(!c.wants_sparkline("GPU", "amdgpu/junction", false));
-        assert!(!c.wants_sparkline("GPU", "amdgpu/mem", false));
-        // A group nobody asked for gets nothing either way.
-        assert!(!c.wants_sparkline("MB", "asusec/VRM", true));
+    fn a_key_is_shown_once() {
+        let c = SystemConfig {
+            trend: vec!["k10temp/Tctl".into()],
+            temps: vec!["nvme/Composite".into(), "k10temp/Tctl".into()],
+            ..SystemConfig::default()
+        };
+        assert_eq!(c.keys(), ["k10temp/Tctl", "nvme/Composite"]);
     }
 
-    /// A key pins the trend to one row wherever it sits in its group.
     #[test]
-    fn a_key_pins_the_sparkline_to_one_row() {
-        let c = SensorsConfig {
-            sparkline: vec!["amdgpu/junction".into()],
-            ..SensorsConfig::default()
-        };
-        assert!(c.wants_sparkline("GPU", "amdgpu/junction", false));
-        assert!(!c.wants_sparkline("GPU", "amdgpu/edge", true));
+    fn the_system_section_parses() {
+        let c = Config::parse(
+            r#"
+            [system]
+            bars  = ["cpu", "gpu", "mem", "vram"]
+            trend = ["k10temp/Tctl"]
+            [system.names]
+            "asusec/VRM" = "VRM"
+            [system.thresholds]
+            "nvme/Composite" = { warn = 60, crit = 70 }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.system.bars[1], BarKind::Gpu);
+        assert_eq!(c.system.names["asusec/VRM"], "VRM");
+        assert_eq!(c.system.thresholds["nvme/Composite"].crit, Some(70.0));
+        assert!(Config::parse("[system]\nbars = [\"disk\"]").is_err());
     }
 
     /// The shipped example must actually parse: `deny_unknown_fields` means a stale
@@ -775,8 +761,8 @@ mod tests {
 
         assert_eq!(parsed.general.tick_ms, default.general.tick_ms);
         assert_eq!(
-            parsed.general.sensor_tick_ms,
-            default.general.sensor_tick_ms
+            parsed.general.system_tick_ms,
+            default.general.system_tick_ms
         );
         assert_eq!(
             parsed.general.network_tick_ms,
@@ -788,12 +774,10 @@ mod tests {
         assert_eq!(parsed.audio.sink, default.audio.sink);
         assert_eq!(parsed.audio.step, default.audio.step);
         assert_eq!(parsed.audio.poll_ms, default.audio.poll_ms);
-        assert_eq!(parsed.sensors.hide, default.sensors.hide);
-        assert_eq!(parsed.sensors.hide_zero, default.sensors.hide_zero);
-        assert_eq!(parsed.sensors.sparkline, default.sensors.sparkline);
-        assert_eq!(parsed.sensors.group_order, default.sensors.group_order);
-        assert_eq!(parsed.sensors.group_map, default.sensors.group_map);
-        assert_eq!(parsed.sensors.opt_in, default.sensors.opt_in);
+        assert!(parsed.system.is_empty(), "the panel is empty by default");
+        assert_eq!(parsed.system.warn, default.system.warn);
+        assert_eq!(parsed.system.crit, default.system.crit);
+        assert!(parsed.system.names.is_empty() && parsed.system.thresholds.is_empty());
         assert_eq!(parsed.power.screen_off, default.power.screen_off);
         assert_eq!(parsed.power.suspend, default.power.suspend);
         assert_eq!(parsed.power.poweroff, default.power.poweroff);

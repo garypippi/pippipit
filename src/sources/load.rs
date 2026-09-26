@@ -12,6 +12,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::config::BarKind;
+
 use crate::sources::provider::{
     COALESCE_WINDOW, Coalesce, Fold, ProviderHandle, Shutdown, wait_for_commands,
 };
@@ -42,13 +44,14 @@ impl Usage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gpu {
-    /// `None` while the driver refuses the read, which it does for a suspended GPU.
+    /// `None` while the driver refuses the read, which it does for a suspended GPU, and
+    /// when no GPU bar asks for it.
     pub busy: Option<u16>,
     pub vram: Usage,
 }
 
-/// One reading. Each part is `None` when its files could not be read, and the rest
-/// still arrive: a machine with no amdgpu card still has a CPU.
+/// One reading. Each part is `None` when no bar asks for it or its files could not be
+/// read, and the rest still arrive: a machine with no amdgpu card still has a CPU.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Load {
     pub cpu: Option<CpuTimes>,
@@ -121,15 +124,25 @@ impl Reader {
         Self::new("/proc", "/sys/class/drm")
     }
 
-    pub fn read(&mut self) -> Load {
+    /// Read what `bars` shows, and nothing else.
+    pub fn read(&mut self, bars: &[BarKind]) -> Load {
+        let wants = |kind| bars.contains(&kind);
         Load {
-            cpu: read(&self.proc.join("stat")).and_then(|s| parse_stat(&s)),
-            memory: read(&self.proc.join("meminfo")).and_then(|s| parse_meminfo(&s)),
-            gpu: self.read_gpu(),
+            cpu: wants(BarKind::Cpu)
+                .then(|| read(&self.proc.join("stat")).and_then(|s| parse_stat(&s)))
+                .flatten(),
+            memory: wants(BarKind::Mem)
+                .then(|| read(&self.proc.join("meminfo")).and_then(|s| parse_meminfo(&s)))
+                .flatten(),
+            gpu: (wants(BarKind::Gpu) || wants(BarKind::Vram))
+                .then(|| self.read_gpu(wants(BarKind::Gpu)))
+                .flatten(),
         }
     }
 
-    fn read_gpu(&mut self) -> Option<Gpu> {
+    /// The load is asked of the GPU's firmware, so it is read only when `busy` says a
+    /// bar shows it; the VRAM figures are the driver's own counters.
+    fn read_gpu(&mut self, busy: bool) -> Option<Gpu> {
         if self.gpu.is_none() {
             self.gpu = find_gpu(&self.drm);
         }
@@ -139,7 +152,10 @@ impl Reader {
             return None;
         };
         Some(Gpu {
-            busy: read_number(&device.join("gpu_busy_percent")).map(|p| p.min(100) as u16),
+            busy: busy
+                .then(|| read_number(&device.join("gpu_busy_percent")))
+                .flatten()
+                .map(|p| p.min(100) as u16),
             vram: Usage {
                 used,
                 total: *total,
@@ -200,6 +216,7 @@ impl Coalesce for LoadCommand {
 /// Reads the load on its own thread. Detached for the same reason the sensors are: a
 /// sysfs read cannot be timed out, and one stuck in a driver must not hold up quitting.
 pub struct LoadProvider {
+    pub bars: Vec<BarKind>,
     pub tick: Duration,
     pub reader: Reader,
 }
@@ -212,12 +229,16 @@ impl LoadProvider {
         let (tx, rx) = std::sync::mpsc::channel();
         let shutdown = Shutdown::new();
         let stop = shutdown.clone();
-        let Self { tick, mut reader } = self;
+        let Self {
+            bars,
+            tick,
+            mut reader,
+        } = self;
         let join = std::thread::Builder::new()
             .name("pippipit-load".into())
             .spawn(move || {
                 loop {
-                    let sample = reader.read();
+                    let sample = reader.read(&bars);
                     if stop.is_requested() || samples.send(sample).is_err() {
                         return;
                     }
@@ -235,6 +256,8 @@ impl LoadProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ALL: &[BarKind] = &[BarKind::Cpu, BarKind::Mem, BarKind::Gpu, BarKind::Vram];
 
     #[test]
     fn stat_counts_iowait_as_idle_and_skips_guest_time() {
@@ -313,7 +336,7 @@ mod tests {
                 ("mem_info_vram_total", "100"),
             ],
         );
-        let gpu = Reader::new(&proc, &drm).read().gpu.unwrap();
+        let gpu = Reader::new(&proc, &drm).read(ALL).gpu.unwrap();
         assert_eq!(gpu.busy, Some(45));
         assert_eq!(
             gpu.vram,
@@ -337,9 +360,9 @@ mod tests {
             ],
         );
         let mut reader = Reader::new(&proc, &drm);
-        reader.read();
+        reader.read(ALL);
         std::fs::write(drm.join("card0/device/gpu_busy_percent"), "").unwrap();
-        let gpu = reader.read().gpu.unwrap();
+        let gpu = reader.read(ALL).gpu.unwrap();
         assert_eq!(gpu.busy, None);
         assert_eq!(gpu.vram.used, 25);
     }
@@ -357,14 +380,34 @@ mod tests {
             ],
         );
         let mut reader = Reader::new(&proc, &drm);
-        reader.read();
+        reader.read(ALL);
         std::fs::write(drm.join("card0/device/mem_info_vram_total"), "999\n").unwrap();
-        assert_eq!(reader.read().gpu.unwrap().vram.total, 100);
+        assert_eq!(reader.read(ALL).gpu.unwrap().vram.total, 100);
+    }
+
+    /// A VRAM bar alone does not ask the firmware for the load.
+    #[test]
+    fn only_what_the_bars_show_is_read() {
+        let (proc, drm) = scratch("wanted");
+        std::fs::write(proc.join("stat"), "cpu  1 0 1 8 0 0 0 0 0 0\n").unwrap();
+        card(
+            &drm,
+            "card0",
+            &[
+                ("gpu_busy_percent", "45"),
+                ("mem_info_vram_used", "25"),
+                ("mem_info_vram_total", "100"),
+            ],
+        );
+        let load = Reader::new(&proc, &drm).read(&[BarKind::Vram]);
+        assert_eq!(load.cpu, None);
+        assert_eq!(load.gpu.unwrap().busy, None);
+        assert_eq!(Reader::new(&proc, &drm).read(&[]), Load::default());
     }
 
     #[test]
     fn a_machine_without_the_files_reads_as_nothing() {
         let (proc, drm) = scratch("empty");
-        assert_eq!(Reader::new(&proc, &drm).read(), Load::default());
+        assert_eq!(Reader::new(&proc, &drm).read(ALL), Load::default());
     }
 }
