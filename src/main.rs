@@ -257,6 +257,18 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
             },
             Event::Sensors,
         )?,
+        load: providers.wire(
+            &handle,
+            "load",
+            |tx| {
+                sources::load::LoadProvider {
+                    tick: Duration::from_millis(config.general.sensor_tick_ms.max(200)),
+                    reader: sources::load::Reader::system(),
+                }
+                .spawn(tx)
+            },
+            Event::Load,
+        )?,
         network: providers.wire(
             &handle,
             "network",

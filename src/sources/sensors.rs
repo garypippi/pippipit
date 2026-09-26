@@ -284,6 +284,7 @@ fn resolve_thresholds(config: &SensorsConfig, key: &str, sysfs: SysfsThresholds)
 
 /// Apply the config: filtering, ordering and the cap.
 fn apply_config(config: &SensorsConfig, mut found: Vec<Reading>) -> Vec<Reading> {
+    found.retain(|r| !config.hide.iter().any(|pattern| matches(pattern, &r.key)));
     if config.hide_zero {
         // An unconnected sensor header reports exactly 0.0°C.
         found.retain(|r| r.celsius != 0.0);
@@ -582,6 +583,28 @@ mod tests {
         );
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].key, "a");
+    }
+
+    /// A hidden reading is gone before the order and the cap are applied, so it does
+    /// not take the place of one that would have been shown.
+    #[test]
+    fn hide_drops_readings_by_key_or_prefix() {
+        let mut c = cfg();
+        c.hide = vec!["asusec/Motherboard".into(), "amdgpu/e*".into()];
+        c.max = 2;
+        let out = apply_config(
+            &c,
+            vec![
+                reading("amdgpu/edge", 40.0),
+                reading("asusec/Motherboard", 30.0),
+                reading("amdgpu/junction", 50.0),
+                reading("nvme/Composite", 35.0),
+            ],
+        );
+        assert_eq!(
+            out.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+            ["amdgpu/junction", "nvme/Composite"]
+        );
     }
 
     #[test]

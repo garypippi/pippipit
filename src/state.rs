@@ -13,11 +13,14 @@ use crate::event::Event;
 use crate::sources::art::{ArtCommand, Placement};
 use crate::sources::audio::AudioCommand;
 use crate::sources::hyprland::{HyprlandCommand, HyprlandSample};
+use crate::sources::load::LoadCommand;
 use crate::sources::media::MediaCommand;
 use crate::sources::network::NetworkCommand;
 use crate::sources::power::{PowerAction, PowerCommand, PowerOutcome};
 use crate::sources::sensors::SensorCommand;
-use crate::store::{AudioStore, MediaStore, NetworkStore, SensorStore, UiState, WorkspaceStore};
+use crate::store::{
+    AudioStore, LoadStore, MediaStore, NetworkStore, SensorStore, UiState, WorkspaceStore,
+};
 use crate::ui::hit::{Action, AudioTarget, ratio_at, volume_at};
 
 /// One channel into each provider. What a provider answers comes back as an [`Event`].
@@ -25,6 +28,7 @@ use crate::ui::hit::{Action, AudioTarget, ratio_at, volume_at};
 /// A send that fails means the provider is gone; the state carries on without it.
 pub struct Senders {
     pub sensors: Sender<SensorCommand>,
+    pub load: Sender<LoadCommand>,
     pub network: Sender<NetworkCommand>,
     /// Volume reads and writes both.
     pub audio: Sender<AudioCommand>,
@@ -46,6 +50,7 @@ impl Senders {
         }
         Self {
             sensors: gone(),
+            load: gone(),
             network: gone(),
             audio: gone(),
             media: gone(),
@@ -60,6 +65,7 @@ pub struct AppState {
     pub config: Config,
     pub now: DateTime<Local>,
     pub sensors: SensorStore,
+    pub load: LoadStore,
     pub audio: AudioStore,
     pub workspaces: WorkspaceStore,
     pub network: NetworkStore,
@@ -81,6 +87,7 @@ impl AppState {
             config,
             now: Local::now(),
             sensors: SensorStore::default(),
+            load: LoadStore::default(),
             audio: AudioStore::default(),
             workspaces: WorkspaceStore::default(),
             network: NetworkStore::default(),
@@ -109,6 +116,7 @@ impl AppState {
                 let history_len = self.config.general.history_len;
                 self.dirty |= self.sensors.apply(result, history_len);
             }
+            Event::Load(load) => self.dirty |= self.load.apply(load),
             Event::Audio(sample) => self.dirty |= self.audio.apply(sample),
             Event::Workspaces(HyprlandSample::Focus(address)) => {
                 self.send_art(ArtCommand::Focus(address))
@@ -123,6 +131,7 @@ impl AppState {
             Event::Refresh => {
                 self.now = Local::now();
                 self.refresh_sensors();
+                let _ = self.senders.load.send(LoadCommand::Refresh);
                 self.refresh_audio();
                 self.refresh_workspaces();
                 self.refresh_network();

@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use crate::sources::audio::{Audio, AudioSample};
 use crate::sources::hyprland::{HyprlandSample, Workspaces};
+use crate::sources::load::{CpuTimes, Gpu, Load, Usage};
 use crate::sources::media::{Media, MediaSample, Status};
 use crate::sources::network::Network;
 use crate::sources::power::PowerAction;
@@ -46,6 +47,40 @@ impl SensorStore {
             // A failed read is not fatal: keep the last value and surface the reason.
             Err(message) => self.error = Some(message),
         }
+        true
+    }
+}
+
+/// CPU, memory and GPU load, with the CPU share worked out between two samples.
+#[derive(Default)]
+pub struct LoadStore {
+    /// Percent busy since the previous sample. `None` until there are two.
+    pub cpu: Option<u16>,
+    pub memory: Option<Usage>,
+    pub gpu: Option<Gpu>,
+    prev_cpu: Option<CpuTimes>,
+}
+
+impl LoadStore {
+    /// Take one sample. The bool says whether the screen needs redrawing.
+    pub fn apply(&mut self, load: Load) -> bool {
+        if let Some(now) = load.cpu {
+            if let Some(prev) = self.prev_cpu {
+                let total = now.total.saturating_sub(prev.total);
+                // No ticks in between (two reads in the same instant) says nothing
+                // about the load, so the last share stands.
+                if total > 0 {
+                    let busy = now.busy.saturating_sub(prev.busy).min(total);
+                    self.cpu = Some((busy * 100 / total) as u16);
+                }
+            }
+            self.prev_cpu = Some(now);
+        } else {
+            self.cpu = None;
+            self.prev_cpu = None;
+        }
+        self.memory = load.memory;
+        self.gpu = load.gpu;
         true
     }
 }
@@ -320,5 +355,31 @@ mod tests {
 
         store.apply(MediaSample::State(track("One", "file:///tmp/new.png")));
         assert_eq!(art(&store), "file:///tmp/new.png");
+    }
+
+    fn cpu(busy: u64, total: u64) -> Load {
+        Load {
+            cpu: Some(CpuTimes { busy, total }),
+            ..Load::default()
+        }
+    }
+
+    /// The CPU share is the busy part of the time between two samples, not since boot.
+    #[test]
+    fn the_cpu_share_is_taken_between_two_samples() {
+        let mut store = LoadStore::default();
+        store.apply(cpu(900, 1000));
+        assert_eq!(store.cpu, None, "one sample has nothing to compare with");
+        store.apply(cpu(925, 1100));
+        assert_eq!(store.cpu, Some(25));
+    }
+
+    #[test]
+    fn a_sample_with_no_time_in_between_keeps_the_last_share() {
+        let mut store = LoadStore::default();
+        store.apply(cpu(0, 0));
+        store.apply(cpu(50, 100));
+        store.apply(cpu(50, 100));
+        assert_eq!(store.cpu, Some(50));
     }
 }

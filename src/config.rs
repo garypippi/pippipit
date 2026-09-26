@@ -117,10 +117,10 @@ pub enum ClockStyle {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SensorsConfig {
-    /// Number of columns in the temperature grid.
-    pub columns: usize,
-    /// The most that are shown; the rest become "+N more".
+    /// The most that are shown; the rest are left out.
     pub max: usize,
+    /// Readings never shown, by key; a trailing `*` matches by prefix.
+    pub hide: Vec<String>,
     /// Hide anything reporting exactly 0.0°C, which is what an unconnected sensor header reports.
     pub hide_zero: bool,
     /// The fallback for sensors with no threshold in sysfs.
@@ -175,8 +175,8 @@ pub struct SensorEntry {
 impl Default for SensorsConfig {
     fn default() -> Self {
         Self {
-            columns: 2,
             max: 12,
+            hide: Vec::new(),
             hide_zero: true,
             warn: 75.0,
             crit: 90.0,
@@ -788,7 +788,7 @@ mod tests {
         assert_eq!(parsed.audio.sink, default.audio.sink);
         assert_eq!(parsed.audio.step, default.audio.step);
         assert_eq!(parsed.audio.poll_ms, default.audio.poll_ms);
-        assert_eq!(parsed.sensors.columns, default.sensors.columns);
+        assert_eq!(parsed.sensors.hide, default.sensors.hide);
         assert_eq!(parsed.sensors.hide_zero, default.sensors.hide_zero);
         assert_eq!(parsed.sensors.sparkline, default.sensors.sparkline);
         assert_eq!(parsed.sensors.group_order, default.sensors.group_order);

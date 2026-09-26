@@ -1,6 +1,7 @@
 pub mod art;
 pub mod audio;
 pub mod hyprland;
+pub mod load;
 pub mod media;
 pub mod network;
 pub mod power;

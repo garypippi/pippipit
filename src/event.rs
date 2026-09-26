@@ -6,6 +6,7 @@ use crossterm::event::Event as TermEvent;
 
 use crate::sources::audio::AudioSample;
 use crate::sources::hyprland::HyprlandSample;
+use crate::sources::load::Load;
 use crate::sources::media::MediaSample;
 use crate::sources::network::Network;
 use crate::sources::power::PowerOutcome;
@@ -19,6 +20,8 @@ pub enum Event {
     Input(TermEvent),
     /// A temperature refresh finished.
     Sensors(Result<Vec<Reading>, String>),
+    /// A CPU, memory and GPU load read finished.
+    Load(Load),
     /// The audio provider reported: a read, or a write that failed.
     Audio(AudioSample),
     /// The Hyprland provider reported: a read, or a switch that was refused.

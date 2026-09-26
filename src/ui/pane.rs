@@ -281,10 +281,9 @@ const LEFT_SEPARATOR_ROW: usize = 4;
 /// The same, for the right pane. The network pane shows one interface and needs five
 /// rows for it - identity, link, rx, tx, selector.
 ///
-/// It leaves the temperature panel six rows: two trend rows and a four-row grid. Over
-/// two columns that is at most eight readings below the trends, and fewer when a group
-/// cannot be split evenly, since a group never straddles the columns. A fifth grid row
-/// is cut by `pad_to_separator` without saying so.
+/// It leaves the system panel six rows: the two rows of load bars, two trend rows and
+/// the other temperatures packed into what is left. A packed row that does not fit is
+/// cut by `pad_to_separator` without saying so.
 const RIGHT_SEPARATOR_ROW: usize = 7;
 
 fn draw_left(
@@ -441,9 +440,9 @@ fn draw_right(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme, hi
     flow.blank();
     flow.place(&sensors::SensorSlot {
         sensors: &state.sensors,
+        load: &state.load,
         config: &state.config.sensors,
         history_len: state.config.general.history_len,
-        columns: state.config.sensors.columns,
     });
     flow.pad_to_separator(RIGHT_SEPARATOR_ROW);
     // What is left below the divider is the network's budget - four rows at the
@@ -458,8 +457,7 @@ fn draw_right(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme, hi
 /// Everything in one column, for a terminal too narrow for two panes.
 ///
 /// The blocks are the same ones the two panes draw; what changes is that they no
-/// longer all fit, so the layout has to choose. The temperatures drop to a single
-/// column, since half of 70 columns is not enough for two.
+/// longer all fit, so the layout has to choose.
 pub fn draw_one_pane(
     frame: &mut Frame,
     area: Rect,
@@ -507,10 +505,9 @@ pub fn draw_one_pane(
     };
     let sensors_block = sensors::SensorSlot {
         sensors: &state.sensors,
+        load: &state.load,
         config: &state.config.sensors,
         history_len: state.config.general.history_len,
-        // Half of 70 columns cannot hold two readings side by side.
-        columns: 1,
     };
     let network_block = network::NetworkSlot {
         network: &state.network,

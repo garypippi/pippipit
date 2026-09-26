@@ -10,6 +10,7 @@ pub mod draw;
 pub mod help;
 pub mod hit;
 pub mod media;
+pub mod meter;
 pub mod network;
 pub mod pane;
 pub mod power;
@@ -391,11 +392,14 @@ mod tests {
         use crate::ui::hit::Action;
         let (text, hits, _) = render_with_hits(145, 18);
 
-        // Find where the bar really is on screen. `░` is the one glyph only the bar
-        // uses - the block clock draws `█` too - and the reading is now drawn *inside*
-        // the bar, so the row's first block glyph is the bar's first column.
+        // Find where the bar really is on screen. `░` is a glyph only a bar uses - the
+        // block clock draws `█` too - and the reading is drawn *inside* the bar, so the
+        // row's first block glyph is the bar's first column. The load bars use it as
+        // well, so the search stays in the left pane.
+        let left_pane = |line: &str| line.chars().take(72).collect::<String>();
         let (row, col) = text
             .lines()
+            .map(left_pane)
             .enumerate()
             .filter(|(_, line)| line.contains('░'))
             .find_map(|(y, line)| {
@@ -733,6 +737,11 @@ mod tests {
             .read(&state.config.sensors)
             .map_err(|e| e.to_string());
         state.reduce(crate::event::Event::Sensors(readings));
+        // The CPU share needs two samples with some time between them.
+        let mut load = crate::sources::load::Reader::system();
+        state.reduce(crate::event::Event::Load(load.read()));
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        state.reduce(crate::event::Event::Load(load.read()));
         state.refresh_audio();
         state.refresh_workspaces();
         state.refresh_network();

@@ -45,6 +45,7 @@ count = 8
 
 [sensors]
 opt_in = ["mt7921*"]   # read a Wi-Fi chip too, which is left alone by default
+hide   = ["asusec/Motherboard"]   # never show this reading
 
 [audio]
 step       = 1

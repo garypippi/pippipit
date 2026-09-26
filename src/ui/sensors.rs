@@ -1,24 +1,26 @@
-//! The temperature panel: a trend row for the readings that asked for one, and a
-//! two-column grid for the rest.
+//! The system panel: load bars for CPU, memory, GPU and VRAM, a trend row for the
+//! temperatures that asked for one, and the rest of the temperatures packed into rows.
 //!
 //! How many sensors exist depends on the system and its kernel config. The count is
-//! never assumed; whatever is found flows into the columns.
+//! never assumed; whatever is found flows into the rows.
 //!
 //! A reading named in `[sensors] sparkline` gets a row of its own, and the trend takes
 //! what is left of it. Beside the value it would get eight columns, forty seconds of a
 //! five minute history - too narrow to read a shape in.
 
+use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::config::SensorsConfig;
+use crate::sources::load::Usage;
 use crate::sources::sensors::Reading;
-use ratatui::layout::Rect;
-
-use crate::store::SensorStore;
+use crate::store::{LoadStore, SensorStore};
+use crate::ui::meter;
 use crate::ui::slot::{DrawCtx, Measure, Rendered, Slot, priority};
 use crate::ui::theme::{Part, Theme};
 use crate::util::sparkline::Scale;
+use crate::util::text::width as text_width;
 
 /// The trend is read as a shape, so the scale is linear and the floor is five degrees:
 /// without it a half-degree wobble would swing across the full height.
@@ -28,8 +30,6 @@ const TREND: Scale = Scale::Linear { min_range: 5.0 };
 const INDENT: usize = 2;
 /// Columns the group heading gets.
 const GROUP_WIDTH: usize = 5;
-/// Columns the sensor label gets. `Motherboard` is eleven.
-const LABEL_WIDTH: usize = 11;
 /// Columns the reading gets, right-aligned. `100°C` is five.
 const VALUE_WIDTH: usize = 5;
 
@@ -41,18 +41,24 @@ const VALUE_WIDTH: usize = 5;
 /// stays the four named colours (interpolating between them would need RGB).
 const COOL: f32 = 0.6;
 
-/// How much of the panel a trend row spends before the sparkline starts.
-fn trend_prefix() -> usize {
-    INDENT + GROUP_WIDTH + LABEL_WIDTH + VALUE_WIDTH + 2
+/// Columns the label field of the trend rows gets: the longest of their labels and a
+/// space, or nothing when every one of them is empty. With no labels the reading sits
+/// straight after the group, its digits under the load bars' readings.
+fn label_width(readings: &[&Reading]) -> usize {
+    match readings.iter().map(|r| text_width(&r.label)).max() {
+        None | Some(0) => 0,
+        Some(longest) => longest + 1,
+    }
 }
 
-/// The sparkline's width on a trend row, given the panel.
+/// The sparkline's width on a trend row, given the panel and the label field.
 ///
 /// Derived rather than fixed, the same way the network one is: a narrower pane has to
 /// shrink, and there is no point asking for more samples than the ring keeps.
-fn trend_width(width: u16, history_len: usize) -> usize {
+fn trend_width(width: u16, label_width: usize, history_len: usize) -> usize {
+    let prefix = INDENT + GROUP_WIDTH + label_width + VALUE_WIDTH + 2;
     (width as usize)
-        .saturating_sub(trend_prefix() + INDENT)
+        .saturating_sub(prefix + INDENT)
         .min(history_len)
 }
 
@@ -94,9 +100,10 @@ fn trend_row<'a>(
     theme: &Theme,
     reading: &Reading,
     heading: bool,
+    label_width: usize,
     width: u16,
 ) -> Line<'a> {
-    let spark = trend_width(width, view.history_len);
+    let spark = trend_width(width, label_width, view.history_len);
     let drawn = view
         .sensors
         .history
@@ -113,7 +120,7 @@ fn trend_row<'a>(
             Style::default().fg(theme.dim),
         ),
         Span::styled(
-            format!("{:<LABEL_WIDTH$}", reading.label),
+            format!("{:<label_width$}", reading.label),
             Style::default().fg(theme.text),
         ),
         Span::styled(
@@ -129,82 +136,199 @@ fn trend_row<'a>(
     ])
 }
 
-/// Distribute into columns without splitting a group.
-///
-/// An even split by count would push the three `GPU` rows across the column boundary,
-/// which breaks the heading elision (blank for every row after the first in a group).
-fn split_columns(readings: &[&Reading], columns: usize) -> Vec<usize> {
-    if columns <= 1 || readings.is_empty() {
-        return vec![readings.len()];
-    }
-    let target = readings.len().div_ceil(columns);
-    let mut sizes = Vec::new();
-    let mut taken = 0usize;
+/// Columns a load bar's name gets. `VRAM` is four.
+const BAR_NAME_WIDTH: usize = 5;
+/// Columns the reading left of a bar gets, right-aligned: `100%`, `14.3`.
+const BAR_VALUE_WIDTH: usize = 4;
+/// Columns the size right of a memory bar gets: `62G`, `128G`. A percentage bar leaves
+/// it blank, so the bars above and below each other start and end in the same columns.
+const BAR_TOTAL_WIDTH: usize = 4;
+/// What a bar row spends besides the bar: margin, name, reading and a space, a space
+/// and the size, and the margin on the right.
+const BAR_CHROME: usize =
+    INDENT + BAR_NAME_WIDTH + BAR_VALUE_WIDTH + 1 + 1 + BAR_TOTAL_WIDTH + INDENT;
+/// The narrowest bar worth drawing side by side with another.
+const MIN_BAR: usize = 8;
+/// Columns between two temperatures on a packed row.
+const CELL_GAP: usize = 3;
 
-    while taken < readings.len() {
-        let remaining_cols = columns - sizes.len();
-        if remaining_cols <= 1 {
-            sizes.push(readings.len() - taken);
-            break;
-        }
-        let mut end = (taken + target).min(readings.len());
-        // Never cut inside a group: walk to the end of the one the boundary lands in.
-        while end < readings.len() && readings[end].group == readings[end - 1].group {
-            end += 1;
-        }
-        sizes.push(end - taken);
-        taken = end;
+/// Bytes as gibibytes, one decimal below a hundred and none above: `9.1`, `124`.
+fn gib(bytes: u64) -> String {
+    let gib = bytes as f64 / (1u64 << 30) as f64;
+    if gib < 100.0 {
+        format!("{gib:.1}")
+    } else {
+        format!("{gib:.0}")
     }
-    while sizes.len() < columns {
-        sizes.push(0);
-    }
-    sizes
 }
 
-/// One cell of the grid, as spans.
+/// What a bar says: how full it is, the reading left of it, and the size right of it.
+struct Bar {
+    name: &'static str,
+    percent: u16,
+    value: String,
+    total: String,
+}
+
+impl Bar {
+    /// A share in percent. `None` is a value the source could not give, read as `-`.
+    fn percent(name: &'static str, percent: Option<u16>) -> Self {
+        Self {
+            name,
+            percent: percent.unwrap_or(0),
+            value: percent.map_or("-".into(), |p| format!("{p}%")),
+            total: String::new(),
+        }
+    }
+
+    /// Memory: gibibytes in use left of the bar, and the size with its unit right of it.
+    fn usage(name: &'static str, usage: Option<Usage>) -> Self {
+        let Some(usage) = usage else {
+            return Self::percent(name, None);
+        };
+        Self {
+            name,
+            percent: usage.percent(),
+            value: gib(usage.used),
+            total: format!("{:.0}G", usage.total as f64 / (1u64 << 30) as f64),
+        }
+    }
+
+    /// The bar in `width` columns, margins included.
+    fn spans<'a>(&self, theme: &Theme, width: usize) -> Vec<Span<'a>> {
+        let bar = width.saturating_sub(BAR_CHROME);
+        let mut spans = vec![
+            Span::styled(
+                format!("{}{:<BAR_NAME_WIDTH$}", " ".repeat(INDENT), self.name),
+                Style::default().fg(theme.dim),
+            ),
+            Span::styled(
+                format!("{:>BAR_VALUE_WIDTH$} ", self.value),
+                Style::default().fg(theme.text),
+            ),
+        ];
+        spans.extend(meter::spans(self.percent, "", theme.accent, bar));
+        spans.push(Span::styled(
+            format!(" {:<BAR_TOTAL_WIDTH$}", self.total),
+            Style::default().fg(theme.dim),
+        ));
+        spans.push(Span::raw(" ".repeat(INDENT)));
+        spans
+    }
+}
+
+/// The four load bars: CPU over memory on the left, GPU over VRAM on the right, or all
+/// four stacked when the panel is too narrow for two. A machine without a GPU that
+/// reports its load gets no GPU bars rather than two empty ones.
+fn bar_rows<'a>(load: &LoadStore, theme: &Theme, width: u16) -> Vec<Line<'a>> {
+    let width = width as usize;
+    let mut bars = vec![
+        Bar::percent("CPU", load.cpu),
+        Bar::usage("MEM", load.memory),
+    ];
+    if let Some(gpu) = load.gpu {
+        bars.push(Bar::percent("GPU", gpu.busy));
+        bars.push(Bar::usage("VRAM", Some(gpu.vram)));
+    }
+
+    let half = width / 2;
+    if half < BAR_CHROME + MIN_BAR {
+        return bars
+            .iter()
+            .map(|bar| Line::from(bar.spans(theme, width)))
+            .collect();
+    }
+    let (left, right) = bars.split_at(2);
+    left.iter()
+        .enumerate()
+        .map(|(i, bar)| {
+            let mut spans = bar.spans(theme, half);
+            if let Some(bar) = right.get(i) {
+                spans.extend(bar.spans(theme, width - half));
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// One temperature on a packed row: heading, label and reading, as spans.
 ///
 /// Three of them, not one: the heading and the label name the thing and the reading is
 /// the thing. Drawn as a single span they shared a colour, so a sensor going over its
 /// limit turned its own name yellow along with the number.
-fn cell_spans<'a>(theme: &Theme, reading: Option<(&Reading, bool)>, width: usize) -> Vec<Span<'a>> {
-    let Some((reading, heading)) = reading else {
-        return vec![Span::raw(" ".repeat(width))];
-    };
-    let group = format!(
-        "{}{:<GROUP_WIDTH$}",
-        " ".repeat(INDENT),
-        if heading { reading.group.as_str() } else { "" }
-    );
-    let label = format!("{:<LABEL_WIDTH$}", reading.label);
-    let value = format!("{:>VALUE_WIDTH$}", format!("{:.0}°C", reading.celsius));
-    let used = group.chars().count() + label.chars().count() + value.chars().count();
-    if used > width {
-        // Too narrow for the pair. The reading is the part that matters, so it is what
-        // survives - and the cell is still exactly its column, or the grid stops
-        // lining up on the row below.
-        return vec![Span::styled(
-            crate::util::text::fit(value.trim(), width),
-            Style::default().fg(value_color(reading, theme)),
-        )];
+fn cell_spans<'a>(theme: &Theme, reading: &Reading, heading: bool) -> Vec<Span<'a>> {
+    let mut spans = Vec::new();
+    // An empty group or label is left out along with its space.
+    if heading && !reading.group.is_empty() {
+        spans.push(Span::styled(
+            format!("{} ", reading.group),
+            Style::default().fg(theme.dim),
+        ));
     }
-    vec![
-        Span::styled(group, Style::default().fg(theme.dim)),
-        Span::styled(label, Style::default().fg(theme.text)),
-        Span::styled(value, Style::default().fg(value_color(reading, theme))),
-        Span::raw(" ".repeat(width - used)),
-    ]
+    if !reading.label.is_empty() {
+        spans.push(Span::styled(
+            format!("{} ", reading.label),
+            Style::default().fg(theme.text),
+        ));
+    }
+    spans.push(Span::styled(
+        format!("{:.0}°C", reading.celsius),
+        Style::default().fg(value_color(reading, theme)),
+    ));
+    spans
 }
 
-/// Return the temperature panel as a sequence of rows; the caller stacks it with
-/// everything else.
-/// What the temperature panel reads.
+fn cell_width(theme: &Theme, reading: &Reading, heading: bool) -> usize {
+    cell_spans(theme, reading, heading)
+        .iter()
+        .map(|span| text_width(&span.content))
+        .sum()
+}
+
+/// The temperatures that have no trend row, packed left to right and wrapped at the
+/// panel's margin.
+///
+/// Packed rather than laid out in fixed columns: under the load bars and the trends
+/// there is room for one row, and four readings side by side only fit at the width
+/// they actually need. A group's name is written once, on the first of its readings in
+/// a row - a row that starts in the middle of a group names it again.
+fn packed_rows<'a>(theme: &Theme, readings: &[&Reading], width: u16) -> Vec<Line<'a>> {
+    let room = (width as usize).saturating_sub(INDENT + INDENT);
+    let mut rows: Vec<Line<'a>> = Vec::new();
+    let mut row: Vec<Span<'a>> = Vec::new();
+    let mut used = 0usize;
+    let mut prev: Option<&str> = None;
+    for reading in readings {
+        let mut heading = prev != Some(reading.group.as_str());
+        let mut cell = cell_width(theme, reading, heading);
+        if used > 0 && used + CELL_GAP + cell > room {
+            rows.push(Line::from(std::mem::take(&mut row)));
+            used = 0;
+            heading = true;
+            cell = cell_width(theme, reading, heading);
+        }
+        if used == 0 {
+            row.push(Span::raw(" ".repeat(INDENT)));
+        } else {
+            row.push(Span::raw(" ".repeat(CELL_GAP)));
+            used += CELL_GAP;
+        }
+        row.extend(cell_spans(theme, reading, heading));
+        used += cell;
+        prev = Some(&reading.group);
+    }
+    if !row.is_empty() {
+        rows.push(Line::from(row));
+    }
+    rows
+}
+
+/// What the system panel reads.
 pub struct SensorSlot<'a> {
     pub sensors: &'a SensorStore,
+    pub load: &'a LoadStore,
     pub config: &'a SensorsConfig,
     pub history_len: usize,
-    /// How many columns the grid is laid out in. A narrow layout passes 1; the config
-    /// is what the two panes use.
-    pub columns: usize,
 }
 
 impl Slot for SensorSlot<'_> {
@@ -212,8 +336,8 @@ impl Slot for SensorSlot<'_> {
         Part::Sensors
     }
 
-    /// Two trend rows and a four-row grid at the reference size, and whatever the
-    /// readings need below that.
+    /// Two bar rows, two trend rows and one packed row at the reference size, and
+    /// whatever the readings need below that.
     fn measure(&self, width: u16) -> Measure {
         let rows = self.lines(&Theme::default(), width).len() as u16;
         Measure {
@@ -230,25 +354,35 @@ impl Slot for SensorSlot<'_> {
 
 impl SensorSlot<'_> {
     fn lines<'a>(&self, theme: &Theme, width: u16) -> Vec<Line<'a>> {
+        let mut out = bar_rows(self.load, theme, width);
+
         if let Some(err) = &self.sensors.error
             && self.sensors.latest.is_empty()
         {
-            return vec![Line::styled(
+            out.push(Line::styled(
                 format!("  sensors unavailable: {err}"),
                 Style::default().fg(theme.dim),
-            )];
+            ));
+            return out;
         }
         if self.sensors.latest.is_empty() {
-            return vec![Line::styled(
+            out.push(Line::styled(
                 "  no temperature sensors found",
                 Style::default().fg(theme.dim),
-            )];
+            ));
+            return out;
         }
 
-        let config: &SensorsConfig = self.config;
-        let trended = wants_trend(config, &self.sensors.latest);
-
-        let mut out = Vec::new();
+        let trended = wants_trend(self.config, &self.sensors.latest);
+        let trends: Vec<&Reading> = self
+            .sensors
+            .latest
+            .iter()
+            .zip(&trended)
+            .filter(|(_, trend)| **trend)
+            .map(|(reading, _)| reading)
+            .collect();
+        let labels = label_width(&trends);
         let mut prev: Option<&str> = None;
         for (reading, trend) in self.sensors.latest.iter().zip(&trended) {
             if !trend {
@@ -256,12 +390,12 @@ impl SensorSlot<'_> {
             }
             let heading = prev != Some(reading.group.as_str());
             prev = Some(&reading.group);
-            out.push(trend_row(self, theme, reading, heading, width));
+            out.push(trend_row(self, theme, reading, heading, labels, width));
         }
 
-        // Everything else goes in the grid, and the heading elision is worked out again
-        // over what is left: with `GPU Edge` promoted to a row, `Hotspot` is the first
-        // `GPU` the grid sees and has to carry the name.
+        // The packed rows work out their headings again over what is left: with
+        // `GPU Edge` promoted to a trend, `Hotspot` is the first `GPU` they see and
+        // has to carry the name.
         let rest: Vec<&Reading> = self
             .sensors
             .latest
@@ -270,50 +404,7 @@ impl SensorSlot<'_> {
             .filter(|(_, trend)| !**trend)
             .map(|(reading, _)| reading)
             .collect();
-        if rest.is_empty() {
-            return out;
-        }
-
-        let sizes = split_columns(&rest, self.columns.max(1));
-        let mut columns: Vec<&[&Reading]> = Vec::new();
-        let mut offset = 0usize;
-        for size in &sizes {
-            columns.push(&rest[offset..offset + size]);
-            offset += size;
-        }
-
-        // Which rows carry their group's name, over the grid's own ordering.
-        let mut heading = Vec::with_capacity(rest.len());
-        let mut prev: Option<&str> = None;
-        for column in &columns {
-            for reading in column.iter() {
-                heading.push(prev != Some(reading.group.as_str()));
-                prev = Some(&reading.group);
-            }
-        }
-
-        let rows = columns.iter().map(|c| c.len()).max().unwrap_or(0);
-        let col_width = (width as usize / columns.len().max(1)).max(20);
-        let mut base = 0usize;
-        let offsets: Vec<usize> = columns
-            .iter()
-            .map(|c| {
-                let at = base;
-                base += c.len();
-                at
-            })
-            .collect();
-
-        for row in 0..rows {
-            let mut spans: Vec<Span<'a>> = Vec::new();
-            for (column, start) in columns.iter().zip(&offsets) {
-                let cell = column
-                    .get(row)
-                    .map(|reading| (*reading, heading[start + row]));
-                spans.extend(cell_spans(theme, cell, col_width));
-            }
-            out.push(Line::from(spans));
-        }
+        out.extend(packed_rows(theme, &rest, width));
         out
     }
 }
@@ -321,6 +412,7 @@ impl SensorSlot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::load::{CpuTimes, Gpu, Load};
     use crate::util::sparkline::Ring;
 
     fn reading(group: &str, label: &str) -> Reading {
@@ -349,10 +441,6 @@ mod tests {
         ]
     }
 
-    fn refs(readings: &[Reading]) -> Vec<&Reading> {
-        readings.iter().collect()
-    }
-
     fn store_with(readings: Vec<Reading>) -> SensorStore {
         let mut store = SensorStore::default();
         for r in &readings {
@@ -368,72 +456,79 @@ mod tests {
         store
     }
 
-    fn slot<'a>(store: &'a SensorStore, config: &'a SensorsConfig) -> SensorSlot<'a> {
-        SensorSlot {
-            sensors: store,
-            config,
-            history_len: 60,
-            columns: config.columns,
-        }
+    const GIB: u64 = 1 << 30;
+
+    /// A machine at work: some CPU, some memory, and an amdgpu card.
+    fn busy() -> LoadStore {
+        let mut load = LoadStore::default();
+        load.apply(Load {
+            cpu: Some(CpuTimes { busy: 0, total: 0 }),
+            ..Load::default()
+        });
+        load.apply(Load {
+            cpu: Some(CpuTimes {
+                busy: 23,
+                total: 100,
+            }),
+            memory: Some(Usage {
+                used: 12 * GIB,
+                total: 31 * GIB,
+            }),
+            gpu: Some(Gpu {
+                busy: Some(45),
+                vram: Usage {
+                    used: 9 * GIB + GIB / 10,
+                    total: 16 * GIB,
+                },
+            }),
+        });
+        load
     }
 
-    fn text(store: &SensorStore, config: &SensorsConfig, width: u16) -> Vec<String> {
-        slot(store, config)
-            .lines(&Theme::default(), width)
+    fn lines_of(lines: &[Line<'_>]) -> Vec<String> {
+        lines
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
     }
 
-    /// The nine-sensor case. The three GPU rows must not straddle the columns.
-    #[test]
-    fn does_not_split_a_group_across_columns() {
-        let readings = nine();
-        let sizes = split_columns(&refs(&readings), 2);
-        assert_eq!(sizes, vec![5, 4]);
-
-        // The boundary lands exactly on a group break.
-        assert_eq!(readings[4].group, "WiFi");
-        assert_eq!(readings[5].group, "NVMe");
+    fn text_with(
+        store: &SensorStore,
+        load: &LoadStore,
+        config: &SensorsConfig,
+        width: u16,
+    ) -> Vec<String> {
+        let slot = SensorSlot {
+            sensors: store,
+            load,
+            config,
+            history_len: 60,
+        };
+        lines_of(&slot.lines(&Theme::default(), width))
     }
 
-    #[test]
-    fn single_column_keeps_everything() {
-        let readings = vec![reading("CPU", "a"), reading("GPU", "b")];
-        assert_eq!(split_columns(&refs(&readings), 1), vec![2]);
-    }
-
-    #[test]
-    fn handles_empty() {
-        assert_eq!(split_columns(&[], 2), vec![0]);
-    }
-
-    #[test]
-    fn five_sensors_split_evenly() {
-        let readings = vec![
-            reading("CPU", "a"),
-            reading("GPU", "b"),
-            reading("MB", "c"),
-            reading("NVMe", "d"),
-            reading("WiFi", "e"),
-        ];
-        assert_eq!(split_columns(&refs(&readings), 2), vec![3, 2]);
+    /// The temperatures only. With no GPU there are two bar rows at any width, CPU
+    /// and memory, side by side or stacked.
+    fn text(store: &SensorStore, config: &SensorsConfig, width: u16) -> Vec<String> {
+        let mut rows = text_with(store, &LoadStore::default(), config, width);
+        rows.drain(..2);
+        rows
     }
 
     /// The point of the change: the trend was eight columns, which is forty seconds of
     /// a five minute history at the default tick. On its own row it gets the panel.
     #[test]
     fn a_trend_row_gives_the_sparkline_the_rest_of_the_panel() {
-        assert_eq!(trend_width(70, 60), 43);
+        assert_eq!(trend_width(70, 11, 60), 43);
         // Never more samples than the ring keeps.
-        assert_eq!(trend_width(70, 20), 20);
+        assert_eq!(trend_width(70, 11, 20), 20);
         // A narrow panel shrinks instead of overflowing.
-        assert_eq!(trend_width(30, 60), 3);
-        assert_eq!(trend_width(20, 60), 0);
+        assert_eq!(trend_width(30, 11, 60), 3);
+        assert_eq!(trend_width(20, 11, 60), 0);
     }
 
-    /// Only the readings `[sensors] sparkline` names get a row; the rest go in the
-    /// grid. The default names the two group headings, `CPU` and `GPU`.
+    /// Only the readings `[sensors] sparkline` names get a row; the rest are packed
+    /// below. The default names the two group headings, `CPU` and `GPU`.
     #[test]
     fn only_the_named_readings_get_a_row_of_their_own() {
         let rows = text(&store_with(nine()), &SensorsConfig::default(), 70);
@@ -442,20 +537,41 @@ mod tests {
         for row in &rows[..2] {
             assert!(row.contains('▄') || row.contains('▅'), "a trend: {row:?}");
         }
-        // Two trend rows and four grid rows: seven readings over two columns.
-        assert_eq!(rows.len(), 6, "{rows:#?}");
+        // Two trend rows, and seven readings packed into two more.
+        assert_eq!(rows.len(), 4, "{rows:#?}");
     }
 
-    /// With `GPU Edge` promoted to a row, `Hotspot` is the first `GPU` the grid sees
-    /// and has to carry the heading - otherwise the group loses its name entirely.
+    /// With `GPU Edge` promoted to a row, `Hotspot` is the first `GPU` the packed rows
+    /// see and has to carry the heading - otherwise the group loses its name entirely.
     #[test]
-    fn the_grid_works_out_its_own_headings() {
+    fn the_packed_rows_work_out_their_own_headings() {
         let rows = text(&store_with(nine()), &SensorsConfig::default(), 70);
-        assert!(rows[2].starts_with("  GPU  Hotspot"), "{:?}", rows[2]);
-        assert!(rows[3].starts_with("       VRAM"), "{:?}", rows[3]);
+        assert!(
+            rows[2].starts_with("  GPU Hotspot 42°C   VRAM 42°C   WiFi Adapter"),
+            "{:?}",
+            rows[2]
+        );
     }
 
-    /// A group nobody asked for gets no row, and asking for none leaves only the grid.
+    /// Every packed row stays inside the panel's margins, and a row that starts in
+    /// the middle of a group names the group again.
+    #[test]
+    fn a_packed_row_wraps_inside_the_margin_and_names_its_group() {
+        let config = SensorsConfig {
+            sparkline: Vec::new(),
+            ..SensorsConfig::default()
+        };
+        let readings = vec![
+            reading("MB", "CPU"),
+            reading("MB", "Motherboard"),
+            reading("MB", "VRM"),
+        ];
+        let rows = text(&store_with(readings), &config, 36);
+        assert_eq!(rows, ["  MB CPU 42°C   Motherboard 42°C", "  MB VRM 42°C"]);
+    }
+
+    /// A group nobody asked for gets no row, and asking for none leaves only the
+    /// packed rows.
     #[test]
     fn a_panel_can_have_no_trends_at_all() {
         let config = SensorsConfig {
@@ -463,9 +579,87 @@ mod tests {
             ..SensorsConfig::default()
         };
         let rows = text(&store_with(nine()), &config, 70);
-        assert_eq!(rows.len(), 5, "nine readings over two columns: {rows:#?}");
-        assert!(rows[0].starts_with("  CPU  Package"), "{:?}", rows[0]);
+        assert_eq!(rows.len(), 3, "nine readings packed: {rows:#?}");
+        assert!(rows[0].starts_with("  CPU Package"), "{:?}", rows[0]);
         assert!(!rows[0].contains('▄'), "no trend anywhere: {:?}", rows[0]);
+    }
+
+    /// CPU over memory, GPU over VRAM. The reading is left of the bar and a memory
+    /// bar's size right of it, and every row is exactly the panel's width.
+    #[test]
+    fn the_load_bars_sit_two_by_two() {
+        let rows = text_with(&store_with(nine()), &busy(), &SensorsConfig::default(), 70);
+        let (cpu, mem) = (&rows[0], &rows[1]);
+        assert!(cpu.starts_with("  CPU   23% █"), "{cpu:?}");
+        assert!(cpu.contains("  GPU   45% █"), "{cpu:?}");
+        assert!(mem.starts_with("  MEM  12.0 █"), "{mem:?}");
+        assert!(mem.contains("░ 31G "), "{mem:?}");
+        assert!(
+            mem.contains("  VRAM  9.1 █") && mem.contains("░ 16G "),
+            "{mem:?}"
+        );
+        for row in &rows[..2] {
+            assert_eq!(text_width(row), 70, "{row:?}");
+            assert!(
+                !row.contains('%') || row.matches('%').count() == 2,
+                "{row:?}"
+            );
+        }
+        // The bars start and end in the same columns on both rows.
+        let span = |row: &str| {
+            let cells: Vec<char> = row.chars().collect();
+            let first = cells.iter().position(|c| ['█', '▍', '░'].contains(c));
+            let last = cells[..35]
+                .iter()
+                .rposition(|c| ['█', '▍', '░'].contains(c));
+            (first, last)
+        };
+        assert_eq!(span(cpu), span(mem));
+    }
+
+    /// An empty label takes no room: the trend rows' readings move up to the column the
+    /// bars' readings start in, and a packed cell is just its group and reading.
+    #[test]
+    fn an_empty_label_takes_no_room() {
+        let bare = |group: &str, key: &str| Reading {
+            key: key.to_string(),
+            label: String::new(),
+            ..reading(group, "x")
+        };
+        let readings = vec![
+            bare("CPU", "k10temp/Tctl"),
+            bare("NVMe", "nvme/Composite"),
+            Reading {
+                group: String::new(),
+                ..reading("GPU", "VRAM")
+            },
+        ];
+        let rows = text(&store_with(readings), &SensorsConfig::default(), 70);
+        // Right-aligned, so the digits sit under the load bars' `23%`.
+        assert!(rows[0].starts_with("  CPU   42°C  ▅"), "{:?}", rows[0]);
+        assert_eq!(rows[1], "  NVMe 42°C   VRAM 42°C");
+    }
+
+    /// Too narrow for two bars side by side, the four stack.
+    #[test]
+    fn a_narrow_panel_stacks_the_bars() {
+        let rows = text_with(&store_with(nine()), &busy(), &SensorsConfig::default(), 36);
+        let names: Vec<&str> = rows[..4].iter().map(|r| r[2..6].trim()).collect();
+        assert_eq!(names, ["CPU", "MEM", "GPU", "VRAM"]);
+    }
+
+    /// Without a GPU that reports its load there is nothing to put in its bars, so
+    /// they are not drawn; a CPU share not worked out yet reads as `-`.
+    #[test]
+    fn no_gpu_means_no_gpu_bars() {
+        let rows = text_with(
+            &store_with(nine()),
+            &LoadStore::default(),
+            &SensorsConfig::default(),
+            70,
+        );
+        assert!(!rows[0].contains("GPU") && !rows[1].contains("VRAM"));
+        assert!(rows[0].contains(" - "), "{:?}", rows[0]);
     }
 
     /// The heading and the label name the thing; the reading is the thing. Drawn as one
@@ -475,7 +669,7 @@ mod tests {
         let theme = Theme::default();
         let mut hot = reading("GPU", "Hotspot");
         hot.celsius = 80.0;
-        let spans = cell_spans(&theme, Some((&hot, true)), 35);
+        let spans = cell_spans(&theme, &hot, true);
         let colored: Vec<_> = spans.iter().map(|s| s.style.fg).collect();
         assert_eq!(colored[0], Some(theme.dim), "the heading stays furniture");
         assert_eq!(colored[1], Some(theme.text), "and so does the label");
@@ -498,26 +692,6 @@ mod tests {
         assert_eq!(at(74.0), theme.text, "warm but under the limit");
         assert_eq!(at(80.0), theme.warn);
         assert_eq!(at(95.0), theme.crit);
-    }
-
-    /// Every cell is the same width, or the columns stop lining up.
-    #[test]
-    fn a_grid_cell_is_always_its_column_width() {
-        let theme = Theme::default();
-        let r = reading("MB", "Motherboard");
-        for width in [20, 24, 35, 60] {
-            let drawn: String = cell_spans(&theme, Some((&r, true)), width)
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect();
-            assert_eq!(drawn.chars().count(), width, "width {width}");
-        }
-        // And an empty slot fills its column too.
-        let blank: String = cell_spans(&theme, None, 35)
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert_eq!(blank.chars().count(), 35);
     }
 
     /// Nothing to draw must still say so rather than leaving the panel blank.
