@@ -369,6 +369,8 @@ pub struct CommandsConfig {
     pub wpa_cli: String,
     /// Reads the IPv4 addresses. It must support `-j`.
     pub ip: String,
+    /// Hears the music the pet dances to.
+    pub cava: String,
     /// How long before an external command is cut off, in milliseconds.
     ///
     /// A safety net so an unresponsive `wpa_cli` cannot freeze the whole TUI.
@@ -392,6 +394,7 @@ impl Default for CommandsConfig {
             ffmpeg: "ffmpeg".to_string(),
             wpa_cli: "wpa_cli".to_string(),
             ip: "ip".to_string(),
+            cava: "cava".to_string(),
             timeout_ms: 1500,
             power_timeout_ms: 20_000,
             hyprland_timeout_ms: 1000,
@@ -480,6 +483,8 @@ impl Default for InputConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct PetConfig {
     pub enabled: bool,
+    /// Dance to whatever is playing, heard through a cava of its own.
+    pub cava: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -782,6 +787,7 @@ mod tests {
         assert_eq!(parsed.clock.style, default.clock.style);
         assert_eq!(parsed.input.mouse, default.input.mouse);
         assert_eq!(parsed.pet.enabled, default.pet.enabled);
+        assert_eq!(parsed.pet.cava, default.pet.cava);
         assert_eq!(parsed.audio.sink, default.audio.sink);
         assert_eq!(parsed.audio.step, default.audio.step);
         assert_eq!(parsed.audio.poll_ms, default.audio.poll_ms);
@@ -805,6 +811,7 @@ mod tests {
         assert_eq!(parsed.commands.ueberzugpp, default.commands.ueberzugpp);
         assert_eq!(parsed.commands.curl, default.commands.curl);
         assert_eq!(parsed.commands.cmus_remote, default.commands.cmus_remote);
+        assert_eq!(parsed.commands.cava, default.commands.cava);
         assert_eq!(parsed.commands.ffmpeg, default.commands.ffmpeg);
         assert_eq!(parsed.network.interface, default.network.interface);
         assert_eq!(parsed.network.exclude, default.network.exclude);

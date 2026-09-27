@@ -38,6 +38,10 @@ click_workspace = true   # clicking a workspace cell switches to it
 # It shows only in the two-pane layout with style = "block". It is redrawn only when
 # it moves or blinks, and it sleeps from midnight to 5:00.
 enabled = false
+# Bounce to the beat of whatever mpris says is playing. This runs a cava of its own
+# ([commands] cava), only while something plays and the slime is on screen; a cava
+# you already run elsewhere is left alone.
+cava = false
 
 [audio]
 sink       = "@DEFAULT_SINK@"  # the name passed on writes; match your Hyprland keybinds
@@ -182,6 +186,7 @@ cmus_remote = "cmus-remote" # which file cmus is playing, for its album art
 ffmpeg    = "ffmpeg"     # album art embedded in a song file
 wpa_cli   = "wpa_cli"
 ip        = "ip"         # must support -j
+cava      = "cava"       # the music the pet dances to
 
 # How long before a command is cut off, in milliseconds.
 # A safety net so an unresponsive wpa_cli cannot freeze the whole TUI.

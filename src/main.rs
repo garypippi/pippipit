@@ -13,7 +13,7 @@ mod ui;
 mod util;
 
 use std::io::{self, Stdout};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use std::sync::mpsc::Sender;
@@ -435,6 +435,22 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
             ),
             false => None,
         },
+        // The pet's dancing hears the music through a cava of its own, which runs only
+        // while the state asks it to.
+        cava: match config.pet.enabled && config.pet.cava {
+            true => Some(providers.wire(
+                &handle,
+                "cava",
+                |tx| {
+                    sources::cava::CavaProvider {
+                        program: config.commands.cava.clone(),
+                    }
+                    .spawn(tx)
+                },
+                Event::Beat,
+            )?),
+            false => None,
+        },
     };
 
     // Terminal input comes from a **blocking read on a dedicated thread**.
@@ -474,23 +490,6 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
     // waiting on any of them.
     let _providers = providers;
 
-    // The pet's steps come on a timer that is re-armed for whenever the next one is due,
-    // rather than at a frame rate: a slime standing still wakes nothing.
-    if let Some(pet) = &ctx.state.pet {
-        handle
-            .insert_source(
-                Timer::from_deadline(pet.next()),
-                |_deadline, _, ctx: &mut AppCtx<'_>| {
-                    ctx.state.reduce(Event::Pet);
-                    match &ctx.state.pet {
-                        Some(pet) => TimeoutAction::ToInstant(pet.next()),
-                        None => TimeoutAction::Drop,
-                    }
-                },
-            )
-            .map_err(|err| anyhow::anyhow!("failed to insert the pet timer: {err}"))?;
-    }
-
     // The workspaces are asked for, and answer when the provider gets to it.
     ctx.state.refresh_workspaces();
 
@@ -498,13 +497,25 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
     ctx.redraw()?;
 
     while ctx.state.running {
+        // The pet's steps come when the next one is due rather than at a frame rate, so
+        // a slime standing still wakes nothing. A beat can bring that moment forward,
+        // which is why it is asked for anew each time round instead of kept on a timer.
+        let wait = ctx.state.pet_due().map_or(IDLE_WAIT, |due| {
+            due.saturating_duration_since(Instant::now()).min(IDLE_WAIT)
+        });
         event_loop
-            .dispatch(Some(Duration::from_millis(200)), &mut ctx)
+            .dispatch(Some(wait), &mut ctx)
             .context("event loop dispatch failed")?;
+        if ctx.state.pet_due().is_some_and(|due| due <= Instant::now()) {
+            ctx.state.reduce(Event::Pet);
+        }
         ctx.redraw()?;
     }
     Ok(())
 }
+
+/// The longest the event loop sleeps with nothing to do.
+const IDLE_WAIT: Duration = Duration::from_millis(200);
 
 /// A borrowing flavour of `App`, so that `main` keeps ownership of the `Terminal`.
 struct AppCtx<'a> {
@@ -529,6 +540,7 @@ impl AppCtx<'_> {
         // Where the art goes is only known once the pane has been laid out.
         let size = self.terminal.size()?;
         self.state.place_art((size.width, size.height));
+        self.state.sync_cava();
         self.state.dirty = false;
         Ok(())
     }

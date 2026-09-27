@@ -4,6 +4,9 @@
 //! due, and nothing wakes the event loop in between: a slime standing still for four
 //! seconds costs one timer, not twenty frames. The choices it makes come from a
 //! seeded generator, so a given seed replays the same walk.
+//!
+//! Music is the one outside input: each beat makes it bounce, and it sways a column to
+//! one side on the strong ones. When the beats stop it goes back to idling.
 
 use std::time::{Duration, Instant};
 
@@ -47,6 +50,10 @@ enum Act {
     Doze,
     /// Asleep until the night is over.
     Sleep,
+    /// Bouncing to a beat: squashed, then on a strong beat in the air a column over.
+    Bounce { strong: bool, frame: u8 },
+    /// Standing between beats, eyes open, until the music has gone quiet a while.
+    Groove,
 }
 
 /// How long one hop frame stays on screen.
@@ -57,6 +64,12 @@ const BLINK: Duration = Duration::from_millis(150);
 const SLEEP_CHECK: Duration = Duration::from_secs(60);
 /// How long a pet that is not on screen waits before it is looked at again.
 const HIDDEN_WAIT: Duration = Duration::from_secs(5);
+/// How long a bounce stays squashed, and how long it is in the air. Both together stay
+/// under the shortest gap between beats, so each beat is seen whole.
+const BOUNCE_SQUASH: Duration = Duration::from_millis(90);
+const BOUNCE_AIR: Duration = Duration::from_millis(140);
+/// How long without a beat before it stops dancing.
+const GROOVE: Duration = Duration::from_secs(3);
 
 pub struct Pet {
     rng: Rng,
@@ -98,6 +111,9 @@ impl Pet {
             Act::Hop { frame: 1 | 2, .. } => (Pose::Stretch, false),
             Act::Hop { .. } => (Pose::Normal, false),
             Act::Doze | Act::Sleep => (Pose::Melt, true),
+            Act::Bounce { frame: 0, .. } => (Pose::Squash, false),
+            Act::Bounce { .. } => (Pose::Stretch, false),
+            Act::Groove => (Pose::Normal, false),
         };
         Look {
             pose,
@@ -111,6 +127,17 @@ impl Pet {
     /// wake the event loop five times a second.
     pub fn hold(&mut self, now: Instant) {
         self.next = now + HIDDEN_WAIT;
+    }
+
+    /// Bounce to a beat, whatever it was doing: music wakes it even at night.
+    ///
+    /// Returns whether the look changed, which is when a redraw is due.
+    pub fn beat(&mut self, now: Instant, strong: bool, room: u16) -> bool {
+        let before = (self.x, self.look());
+        self.x = self.x.min(room);
+        self.act = Act::Bounce { strong, frame: 0 };
+        self.next = now + BOUNCE_SQUASH;
+        before != (self.x, self.look())
     }
 
     /// Take the step that is due. `room` is how many columns the slime can move
@@ -156,6 +183,28 @@ impl Pet {
                 HOP_FRAME
             }
             Act::Doze => {
+                self.act = Act::Stand {
+                    rests: 1,
+                    blink: false,
+                };
+                self.rest()
+            }
+            Act::Bounce {
+                strong: true,
+                frame: 0,
+            } => {
+                self.sway(room);
+                self.act = Act::Bounce {
+                    strong: true,
+                    frame: 1,
+                };
+                BOUNCE_AIR
+            }
+            Act::Bounce { .. } => {
+                self.act = Act::Groove;
+                GROOVE
+            }
+            Act::Groove => {
                 self.act = Act::Stand {
                     rests: 1,
                     blink: false,
@@ -210,6 +259,24 @@ impl Pet {
         };
         self.act = Act::Hop { target, frame: 0 };
         HOP_FRAME
+    }
+
+    /// One column the way it faces, now and then turning first, and always at a wall.
+    fn sway(&mut self, room: u16) {
+        let at_wall = match self.facing {
+            Facing::Left => self.x == 0,
+            Facing::Right => self.x >= room,
+        };
+        if at_wall || self.rng.below(4) == 0 {
+            self.facing = match self.facing {
+                Facing::Left => Facing::Right,
+                Facing::Right => Facing::Left,
+            };
+        }
+        self.x = match self.facing {
+            Facing::Left => self.x.saturating_sub(1),
+            Facing::Right => (self.x + 1).min(room),
+        };
     }
 
     /// One column towards `target`.
@@ -337,6 +404,85 @@ mod tests {
         assert_eq!(pet.x(5), 5);
         pet.step(pet.next(), 5, false);
         assert!(pet.x(5) <= 5);
+    }
+
+    /// Beats a quarter of a second apart, as music would send them, then silence.
+    fn dance(pet: &mut Pet, start: Instant, beats: u32, room: u16) -> Instant {
+        let mut now = start;
+        for i in 0..beats {
+            let beat_at = start + Duration::from_millis(250 * u64::from(i));
+            while pet.next() <= beat_at {
+                now = pet.next();
+                pet.step(now, room, false);
+            }
+            now = beat_at;
+            pet.beat(now, i % 2 == 0, room);
+        }
+        now
+    }
+
+    /// A beat squashes it at once, a strong one then lifts it a column over, and between
+    /// beats it stands with its eyes open.
+    #[test]
+    fn a_beat_bounces_it() {
+        let start = Instant::now();
+        let mut pet = Pet::new(2, start);
+        pet.x = 10;
+        assert!(pet.beat(start, true, 29));
+        assert_eq!(pet.look().pose, Pose::Squash);
+        assert_eq!(pet.next(), start + BOUNCE_SQUASH);
+
+        pet.step(pet.next(), 29, false);
+        assert_eq!(pet.look().pose, Pose::Stretch);
+        assert_eq!(pet.x(29).abs_diff(10), 1);
+
+        pet.step(pet.next(), 29, false);
+        assert_eq!(pet.look().pose, Pose::Normal);
+        assert!(!pet.look().eyes_closed);
+
+        pet.beat(pet.next(), false, 29);
+        pet.step(pet.next(), 29, false);
+        assert_eq!(
+            pet.look().pose,
+            Pose::Normal,
+            "a weak beat does not lift it"
+        );
+    }
+
+    /// Dancing, it stays in the room, and some time after the last beat it idles again.
+    #[test]
+    fn it_dances_in_the_room_and_stops_when_the_music_does() {
+        let start = Instant::now();
+        let mut pet = Pet::new(6, start);
+        let end = dance(&mut pet, start, 200, 5);
+        assert!(pet.x(5) <= 5);
+        let mut now = end;
+        while now < end + GROOVE + Duration::from_secs(1) {
+            now = pet.next();
+            pet.step(now, 5, false);
+            assert!(pet.x(5) <= 5);
+        }
+        assert!(matches!(
+            pet.act,
+            Act::Stand { .. } | Act::Hop { .. } | Act::Doze
+        ));
+    }
+
+    /// Music wakes it at night; once the music stops it goes back to sleep.
+    #[test]
+    fn music_wakes_it_at_night() {
+        let start = Instant::now();
+        let mut pet = Pet::new(1, start);
+        for _ in 0..10 {
+            pet.step(pet.next(), 29, true);
+        }
+        assert!(pet.look().asleep);
+        pet.beat(pet.next(), true, 29);
+        assert!(!pet.look().asleep);
+        for _ in 0..20 {
+            pet.step(pet.next(), 29, true);
+        }
+        assert!(pet.look().asleep);
     }
 
     /// With no room it stays put and never tries to hop.

@@ -5,6 +5,7 @@
 use crossterm::event::Event as TermEvent;
 
 use crate::sources::audio::AudioSample;
+use crate::sources::cava::Beat;
 use crate::sources::hyprland::HyprlandSample;
 use crate::sources::load::Load;
 use crate::sources::media::MediaSample;
@@ -34,6 +35,8 @@ pub enum Event {
     Power(PowerOutcome),
     /// The pet's next step is due.
     Pet,
+    /// The music the pet listens to hit a beat.
+    Beat(Beat),
     /// Force a refresh of every source.
     Refresh,
     /// A request to quit.

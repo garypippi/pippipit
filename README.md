@@ -55,6 +55,7 @@ max_volume = 150
 
 [pet]
 enabled = true   # a slime on the workspace strip (2-pane, block clock)
+cava    = true   # it dances while music plays, through a cava of its own
 
 [power]
 suspend  = ["loginctl", "suspend"]

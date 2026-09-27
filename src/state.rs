@@ -15,9 +15,11 @@ use crate::event::Event;
 use crate::pet::Pet;
 use crate::sources::art::{ArtCommand, Placement};
 use crate::sources::audio::AudioCommand;
+use crate::sources::cava::CavaCommand;
 use crate::sources::hyprland::{HyprlandCommand, HyprlandSample};
 use crate::sources::load::LoadCommand;
 use crate::sources::media::MediaCommand;
+use crate::sources::media::Status;
 use crate::sources::network::NetworkCommand;
 use crate::sources::power::{PowerAction, PowerCommand, PowerOutcome};
 use crate::sources::sensors::SensorCommand;
@@ -42,6 +44,8 @@ pub struct Senders {
     pub power: Sender<PowerCommand>,
     /// Where the album art goes, and which window has focus. `None` while the art is off.
     pub art: Option<Sender<ArtCommand>>,
+    /// Whether the pet's cava runs. `None` while the pet or its dancing is off.
+    pub cava: Option<Sender<CavaCommand>>,
 }
 
 #[cfg(test)]
@@ -60,6 +64,7 @@ impl Senders {
             hyprland: gone(),
             power: gone(),
             art: None,
+            cava: None,
         }
     }
 }
@@ -76,6 +81,8 @@ pub struct AppState {
     pub ui: UiState,
     /// The slime above the workspaces. `None` while `[pet]` is off.
     pub pet: Option<Pet>,
+    /// Whether the pet's cava was last told to run, so the same word is not sent again.
+    cava_listening: bool,
     /// Where commands to the providers go.
     pub senders: Senders,
     /// The placement the art provider was last told, so an unchanged one is not sent again.
@@ -95,6 +102,7 @@ impl AppState {
         });
         Self {
             pet,
+            cava_listening: false,
             config,
             now: Local::now(),
             sensors: SensorStore::default(),
@@ -149,6 +157,7 @@ impl AppState {
                 self.dirty = true;
             }
             Event::Pet => self.step_pet(Instant::now()),
+            Event::Beat(beat) => self.beat_pet(Instant::now(), beat.strong),
             Event::Quit => self.running = false,
             Event::Input(term_event) => self.on_input(term_event),
         }
@@ -167,6 +176,41 @@ impl AppState {
         let room = area.width.saturating_sub(sprite);
         let night = self.now.hour() < 5;
         self.dirty |= pet.step(now, room, night);
+    }
+
+    /// Bounce the pet to a beat, if it is on screen.
+    fn beat_pet(&mut self, now: Instant, strong: bool) {
+        let (Some(pet), Some(area)) = (&mut self.pet, self.ui.hits.pet) else {
+            return;
+        };
+        let room = area
+            .width
+            .saturating_sub(crate::ui::pet::width(self.config.theme.nerd_font));
+        self.dirty |= pet.beat(now, strong, room);
+    }
+
+    /// When the pet's next step is due, if there is a pet.
+    pub fn pet_due(&self) -> Option<Instant> {
+        self.pet.as_ref().map(Pet::next)
+    }
+
+    /// Run the pet's cava only while something plays and the pet is on screen to dance:
+    /// cava costs CPU for as long as it runs, silence included. Called after each draw,
+    /// which is when both can have changed.
+    pub fn sync_cava(&mut self) {
+        let Some(cava) = &self.senders.cava else {
+            return;
+        };
+        let playing = self
+            .media
+            .latest
+            .as_ref()
+            .is_some_and(|media| media.status == Status::Playing);
+        let listen = playing && self.ui.hits.pet.is_some();
+        if listen != self.cava_listening {
+            let _ = cava.send(CavaCommand::Listen(listen));
+            self.cava_listening = listen;
+        }
     }
 
     /// Ask for a fresh temperature read, thresholds included. The provider answers with
