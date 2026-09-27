@@ -5,6 +5,7 @@
 
 mod config;
 mod event;
+mod pet;
 mod sources;
 mod state;
 mod store;
@@ -472,6 +473,23 @@ fn run(terminal: &mut Tui, config: Config) -> Result<()> {
     // Held until `run` returns, so that quitting asks every provider to stop before
     // waiting on any of them.
     let _providers = providers;
+
+    // The pet's steps come on a timer that is re-armed for whenever the next one is due,
+    // rather than at a frame rate: a slime standing still wakes nothing.
+    if let Some(pet) = &ctx.state.pet {
+        handle
+            .insert_source(
+                Timer::from_deadline(pet.next()),
+                |_deadline, _, ctx: &mut AppCtx<'_>| {
+                    ctx.state.reduce(Event::Pet);
+                    match &ctx.state.pet {
+                        Some(pet) => TimeoutAction::ToInstant(pet.next()),
+                        None => TimeoutAction::Drop,
+                    }
+                },
+            )
+            .map_err(|err| anyhow::anyhow!("failed to insert the pet timer: {err}"))?;
+    }
 
     // The workspaces are asked for, and answer when the provider gets to it.
     ctx.state.refresh_workspaces();

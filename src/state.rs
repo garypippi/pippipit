@@ -2,7 +2,9 @@
 
 use std::sync::mpsc::Sender;
 
-use chrono::{DateTime, Local};
+use std::time::Instant;
+
+use chrono::{DateTime, Local, Timelike};
 use crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -10,6 +12,7 @@ use crossterm::event::{
 
 use crate::config::Config;
 use crate::event::Event;
+use crate::pet::Pet;
 use crate::sources::art::{ArtCommand, Placement};
 use crate::sources::audio::AudioCommand;
 use crate::sources::hyprland::{HyprlandCommand, HyprlandSample};
@@ -71,6 +74,8 @@ pub struct AppState {
     pub network: NetworkStore,
     pub media: MediaStore,
     pub ui: UiState,
+    /// The slime above the workspaces. `None` while `[pet]` is off.
+    pub pet: Option<Pet>,
     /// Where commands to the providers go.
     pub senders: Senders,
     /// The placement the art provider was last told, so an unchanged one is not sent again.
@@ -83,7 +88,13 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: Config, senders: Senders) -> Self {
+        let now = Local::now();
+        let pet = config.pet.enabled.then(|| {
+            // Seeded from the clock: a replayed walk is for the tests, not for every start.
+            Pet::new(now.timestamp_subsec_nanos().into(), Instant::now())
+        });
         Self {
+            pet,
             config,
             now: Local::now(),
             sensors: SensorStore::default(),
@@ -137,9 +148,25 @@ impl AppState {
                 self.refresh_network();
                 self.dirty = true;
             }
+            Event::Pet => self.step_pet(Instant::now()),
             Event::Quit => self.running = false,
             Event::Input(term_event) => self.on_input(term_event),
         }
+    }
+
+    /// Take the pet's step that is due, or put it off while the pet is not on screen.
+    fn step_pet(&mut self, now: Instant) {
+        let Some(pet) = &mut self.pet else {
+            return;
+        };
+        let Some(area) = self.ui.hits.pet else {
+            pet.hold(now);
+            return;
+        };
+        let sprite = crate::ui::pet::width(self.config.theme.nerd_font);
+        let room = area.width.saturating_sub(sprite);
+        let night = self.now.hour() < 5;
+        self.dirty |= pet.step(now, room, night);
     }
 
     /// Ask for a fresh temperature read, thresholds included. The provider answers with

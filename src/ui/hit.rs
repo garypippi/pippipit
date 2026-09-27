@@ -67,12 +67,16 @@ pub struct HitMap {
     /// likewise something only drawing can say: the event loop hands it to the art
     /// provider.
     pub art: Option<Rect>,
+    /// The rows the pet hops about in, or `None` while the layout has no room for it.
+    /// The pet stops stepping while it is not on screen.
+    pub pet: Option<Rect>,
 }
 
 impl HitMap {
     pub fn clear(&mut self) {
         self.hits.clear();
         self.art = None;
+        self.pet = None;
     }
 
     pub fn push(&mut self, area: Rect, action: Action) {

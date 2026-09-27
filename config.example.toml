@@ -33,6 +33,12 @@ mouse = true             # false restores the terminal's own text selection,
                          # at the cost of every click. --no-mouse does the same
 click_workspace = true   # clicking a workspace cell switches to it
 
+[pet]
+# A slime hopping about on the workspace strip, in the rows beside the block clock.
+# It shows only in the two-pane layout with style = "block". It is redrawn only when
+# it moves or blinks, and it sleeps from midnight to 5:00.
+enabled = false
+
 [audio]
 sink       = "@DEFAULT_SINK@"  # the name passed on writes; match your Hyprland keybinds
 source     = "@DEFAULT_SOURCE@"  # the same, for the microphone
@@ -221,7 +227,8 @@ nerd_font = true
 frame = "full"
 
 # Colours for one block, each falling back to the [theme] value above.
-# Blocks: clock (with the date), workspaces, audio, media, system, network, power.
+# Blocks: clock (with the date), workspaces, audio, media, system, network, power,
+# pet (the slime is drawn in accent, its sleeping z in dim).
 # Keys: accent, text, dim, warn, crit, sparkline. border stays shared, since the
 # frame belongs to every block. Setting a block's accent recolours its trend too,
 # unless a sparkline colour is set here or in [theme].

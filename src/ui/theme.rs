@@ -18,10 +18,11 @@ pub enum Part {
     System,
     Network,
     Power,
+    Pet,
 }
 
 impl Part {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
 }
 
 /// One block's colours as parsed, `None` wherever `[theme]` decides.
@@ -96,6 +97,7 @@ impl Theme {
                 &config.system,
                 &config.network,
                 &config.power,
+                &config.pet,
             ]
             .map(Overrides::from_config),
         }

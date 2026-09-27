@@ -414,6 +414,25 @@ fn draw_left(
 
     flow.finish(frame, hits);
 
+    // The pet sits on the workspace strip, in the rows above it that the block clock
+    // leaves free: the blank row under the date and the clock's first two.
+    if let Some(pet) = &state.pet
+        && block
+        && strip_columns >= super::pet::width(theme.nerd_font)
+    {
+        let rows = super::pet::ROWS;
+        let pet_area = Rect::new(strip_x, strip_row - rows, strip_columns, rows);
+        let room = strip_columns - super::pet::width(theme.nerd_font);
+        super::pet::draw(
+            frame.buffer_mut(),
+            pet_area,
+            pet.x(room),
+            pet.look(),
+            &theme.part(Part::Pet),
+        );
+        hits.pet = Some(pet_area);
+    }
+
     if art {
         // Under the art's own window, so it shows only while there is no art to show.
         write_str(

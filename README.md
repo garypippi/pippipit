@@ -53,6 +53,9 @@ temps = ["nvme/Composite", "asusec/VRM"]
 step       = 1
 max_volume = 150
 
+[pet]
+enabled = true   # a slime on the workspace strip (2-pane, block clock)
+
 [power]
 suspend  = ["loginctl", "suspend"]
 poweroff = ["loginctl", "poweroff"]
@@ -62,6 +65,6 @@ accent    = "cyan"
 nerd_font = true
 frame     = "full"   # full | top
 
-[theme.clock]         # also workspaces, audio, media, system, network, power
+[theme.clock]         # also workspaces, audio, media, system, network, power, pet
 accent = "#ebcb8b"
 ```

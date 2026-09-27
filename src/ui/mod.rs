@@ -13,6 +13,7 @@ pub mod media;
 pub mod meter;
 pub mod network;
 pub mod pane;
+pub mod pet;
 pub mod power;
 pub mod slot;
 pub mod system;

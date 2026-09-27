@@ -32,6 +32,8 @@ pub enum Event {
     Media(MediaSample),
     /// A power action finished running, or failed to.
     Power(PowerOutcome),
+    /// The pet's next step is due.
+    Pet,
     /// Force a refresh of every source.
     Refresh,
     /// A request to quit.

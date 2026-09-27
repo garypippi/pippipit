@@ -20,6 +20,7 @@ pub struct Config {
     pub network: NetworkConfig,
     pub commands: CommandsConfig,
     pub input: InputConfig,
+    pub pet: PetConfig,
     pub theme: ThemeConfig,
 }
 
@@ -474,6 +475,13 @@ impl Default for InputConfig {
     }
 }
 
+/// `[pet]`: a slime hopping about above the workspaces, beside the block clock.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PetConfig {
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeConfig {
@@ -497,6 +505,7 @@ pub struct ThemeConfig {
     pub system: PartColors,
     pub network: PartColors,
     pub power: PartColors,
+    pub pet: PartColors,
 }
 
 /// `[theme.<block>]`: the colours one block draws in, each falling back to `[theme]`.
@@ -532,6 +541,7 @@ impl Default for ThemeConfig {
             system: PartColors::default(),
             network: PartColors::default(),
             power: PartColors::default(),
+            pet: PartColors::default(),
         }
     }
 }
@@ -771,6 +781,7 @@ mod tests {
         assert_eq!(parsed.general.history_len, default.general.history_len);
         assert_eq!(parsed.clock.style, default.clock.style);
         assert_eq!(parsed.input.mouse, default.input.mouse);
+        assert_eq!(parsed.pet.enabled, default.pet.enabled);
         assert_eq!(parsed.audio.sink, default.audio.sink);
         assert_eq!(parsed.audio.step, default.audio.step);
         assert_eq!(parsed.audio.poll_ms, default.audio.poll_ms);

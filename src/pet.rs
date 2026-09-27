@@ -1,0 +1,350 @@
+//! The pet: a slime that hops about in the rows above the workspaces.
+//!
+//! It is a state machine driven by time alone. Each step says when the next one is
+//! due, and nothing wakes the event loop in between: a slime standing still for four
+//! seconds costs one timer, not twenty frames. The choices it makes come from a
+//! seeded generator, so a given seed replays the same walk.
+
+use std::time::{Duration, Instant};
+
+/// The shape the slime is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pose {
+    Normal,
+    /// Pressed flat, about to jump.
+    Squash,
+    /// In the air.
+    Stretch,
+    /// Melted into a puddle: dozing or asleep.
+    Melt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Facing {
+    Left,
+    Right,
+}
+
+/// How the slime looks right now: everything drawing needs besides its position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Look {
+    pub pose: Pose,
+    pub facing: Facing,
+    pub eyes_closed: bool,
+    /// Asleep for the night, as opposed to a doze.
+    pub asleep: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Act {
+    /// Standing still. `rests` more blinks come before it moves on; `blink` is the
+    /// short step with the eyes shut.
+    Stand { rests: u8, blink: bool },
+    /// Hopping one column at a time towards `target`. A hop is four frames: squash,
+    /// two in the air (one column each), and the landing.
+    Hop { target: u16, frame: u8 },
+    /// A short doze in the day.
+    Doze,
+    /// Asleep until the night is over.
+    Sleep,
+}
+
+/// How long one hop frame stays on screen.
+const HOP_FRAME: Duration = Duration::from_millis(200);
+/// How long the eyes stay shut in a blink.
+const BLINK: Duration = Duration::from_millis(150);
+/// How often a sleeping slime checks whether the night is over.
+const SLEEP_CHECK: Duration = Duration::from_secs(60);
+/// How long a pet that is not on screen waits before it is looked at again.
+const HIDDEN_WAIT: Duration = Duration::from_secs(5);
+
+pub struct Pet {
+    rng: Rng,
+    /// Columns from the left end of the room.
+    x: u16,
+    facing: Facing,
+    act: Act,
+    next: Instant,
+}
+
+impl Pet {
+    pub fn new(seed: u64, now: Instant) -> Self {
+        Self {
+            rng: Rng::new(seed),
+            x: 0,
+            facing: Facing::Right,
+            act: Act::Stand {
+                rests: 1,
+                blink: false,
+            },
+            next: now + Duration::from_secs(1),
+        }
+    }
+
+    /// When the next step is due.
+    pub fn next(&self) -> Instant {
+        self.next
+    }
+
+    /// Columns from the left end of the room, never past `room`.
+    pub fn x(&self, room: u16) -> u16 {
+        self.x.min(room)
+    }
+
+    pub fn look(&self) -> Look {
+        let (pose, eyes_closed) = match self.act {
+            Act::Stand { blink, .. } => (Pose::Normal, blink),
+            Act::Hop { frame: 0, .. } => (Pose::Squash, false),
+            Act::Hop { frame: 1 | 2, .. } => (Pose::Stretch, false),
+            Act::Hop { .. } => (Pose::Normal, false),
+            Act::Doze | Act::Sleep => (Pose::Melt, true),
+        };
+        Look {
+            pose,
+            facing: self.facing,
+            eyes_closed,
+            asleep: self.act == Act::Sleep,
+        }
+    }
+
+    /// Put the next step off while the pet is not on screen, so a hidden pet does not
+    /// wake the event loop five times a second.
+    pub fn hold(&mut self, now: Instant) {
+        self.next = now + HIDDEN_WAIT;
+    }
+
+    /// Take the step that is due. `room` is how many columns the slime can move
+    /// across (the area's width less its own), `night` whether it should be asleep.
+    ///
+    /// Returns whether the look or the position changed, which is when a redraw is due.
+    pub fn step(&mut self, now: Instant, room: u16, night: bool) -> bool {
+        let before = (self.x, self.look());
+        self.x = self.x.min(room);
+        let wait = match self.act {
+            Act::Stand { rests, blink: true } => {
+                self.act = Act::Stand {
+                    rests,
+                    blink: false,
+                };
+                self.rest()
+            }
+            Act::Stand {
+                rests,
+                blink: false,
+            } if rests > 0 && !night => {
+                self.act = Act::Stand {
+                    rests: rests - 1,
+                    blink: true,
+                };
+                BLINK
+            }
+            Act::Stand { .. } => self.decide(room, night),
+            Act::Hop { target, frame } => {
+                let target = target.min(room);
+                match frame {
+                    0 | 1 => {
+                        self.x = self.toward(target);
+                        self.act = Act::Hop {
+                            target,
+                            frame: frame + 1,
+                        };
+                    }
+                    2 => self.act = Act::Hop { target, frame: 3 },
+                    _ if self.x == target => return self.land(now, before),
+                    _ => self.act = Act::Hop { target, frame: 0 },
+                }
+                HOP_FRAME
+            }
+            Act::Doze => {
+                self.act = Act::Stand {
+                    rests: 1,
+                    blink: false,
+                };
+                self.rest()
+            }
+            Act::Sleep if night => SLEEP_CHECK,
+            Act::Sleep => {
+                self.act = Act::Stand {
+                    rests: 1,
+                    blink: false,
+                };
+                self.rest()
+            }
+        };
+        self.next = now + wait;
+        before != (self.x, self.look())
+    }
+
+    /// The landing that ends a walk: stand where it came down.
+    fn land(&mut self, now: Instant, before: (u16, Look)) -> bool {
+        self.act = Act::Stand {
+            rests: self.rng.below(3) as u8,
+            blink: false,
+        };
+        self.next = now + self.rest();
+        before != (self.x, self.look())
+    }
+
+    /// What to do once the rests are over.
+    fn decide(&mut self, room: u16, night: bool) -> Duration {
+        if night {
+            self.act = Act::Sleep;
+            return SLEEP_CHECK;
+        }
+        if self.rng.below(4) == 0 {
+            self.act = Act::Doze;
+            return Duration::from_millis(5_000 + self.rng.below(15_000));
+        }
+        let target = self.rng.below(u64::from(room) + 1) as u16;
+        if target == self.x {
+            self.act = Act::Stand {
+                rests: 1 + self.rng.below(2) as u8,
+                blink: false,
+            };
+            return self.rest();
+        }
+        self.facing = if target > self.x {
+            Facing::Right
+        } else {
+            Facing::Left
+        };
+        self.act = Act::Hop { target, frame: 0 };
+        HOP_FRAME
+    }
+
+    /// One column towards `target`.
+    fn toward(&self, target: u16) -> u16 {
+        match self.x.cmp(&target) {
+            std::cmp::Ordering::Less => self.x + 1,
+            std::cmp::Ordering::Greater => self.x - 1,
+            std::cmp::Ordering::Equal => self.x,
+        }
+    }
+
+    /// How long it stands with its eyes open between blinks.
+    fn rest(&mut self) -> Duration {
+        Duration::from_millis(1_500 + self.rng.below(2_500))
+    }
+}
+
+/// xorshift64: enough to make the pet's choices look unplanned, and small enough not to
+/// be worth a dependency.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        // Zero is xorshift's one fixed point.
+        Self(seed.max(1))
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    /// A number in `0..n`, `n` above zero.
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs the pet from `seed` for `steps` steps, recording where it is and how it
+    /// looks after each.
+    fn walk(seed: u64, steps: usize, room: u16, night: bool) -> Vec<(u16, Look, Duration)> {
+        let start = Instant::now();
+        let mut pet = Pet::new(seed, start);
+        let mut out = Vec::new();
+        for _ in 0..steps {
+            let now = pet.next();
+            pet.step(now, room, night);
+            out.push((pet.x(room), pet.look(), pet.next() - now));
+        }
+        out
+    }
+
+    /// The same seed replays the same walk: the pet has no input but time.
+    #[test]
+    fn a_seed_replays_the_same_walk() {
+        assert_eq!(walk(7, 500, 29, false), walk(7, 500, 29, false));
+        assert_ne!(walk(7, 500, 29, false), walk(8, 500, 29, false));
+    }
+
+    /// It never leaves the room, and it moves at most one column a step.
+    #[test]
+    fn it_stays_in_the_room_and_moves_a_column_at_a_time() {
+        let steps = walk(3, 2000, 29, false);
+        let mut last = 0;
+        for &(x, _, _) in &steps {
+            assert!(x <= 29);
+            assert!(x.abs_diff(last) <= 1, "{last} -> {x}");
+            last = x;
+        }
+        assert!(steps.iter().any(|&(x, _, _)| x > 10), "it does get about");
+    }
+
+    /// Every step is due later than the one before, and a still slime waits long:
+    /// only a hop or a blink comes round quickly.
+    #[test]
+    fn the_next_step_is_always_ahead_and_short_only_while_moving() {
+        for (_, look, wait) in walk(5, 2000, 29, false) {
+            assert!(wait > Duration::ZERO);
+            if wait < Duration::from_secs(1) {
+                assert!(
+                    look.pose != Pose::Melt,
+                    "a melted slime has nothing to animate: {look:?}"
+                );
+            }
+        }
+    }
+
+    /// At night it falls asleep and then only checks the hour once a minute.
+    #[test]
+    fn at_night_it_sleeps_and_wakes_rarely() {
+        let steps = walk(1, 50, 29, true);
+        let tail = &steps[10..];
+        assert!(tail.iter().all(|&(_, look, _)| look.asleep));
+        assert!(tail.iter().all(|&(_, _, wait)| wait == SLEEP_CHECK));
+    }
+
+    /// When the night ends it gets up.
+    #[test]
+    fn it_wakes_when_the_night_is_over() {
+        let start = Instant::now();
+        let mut pet = Pet::new(1, start);
+        for _ in 0..10 {
+            pet.step(pet.next(), 29, true);
+        }
+        assert!(pet.look().asleep);
+        pet.step(pet.next(), 29, false);
+        assert!(!pet.look().asleep);
+    }
+
+    /// A room that shrinks under the slime pulls it back in rather than drawing it
+    /// past the edge.
+    #[test]
+    fn a_shrunk_room_pulls_it_back() {
+        let start = Instant::now();
+        let mut pet = Pet::new(9, start);
+        pet.x = 20;
+        assert_eq!(pet.x(5), 5);
+        pet.step(pet.next(), 5, false);
+        assert!(pet.x(5) <= 5);
+    }
+
+    /// With no room it stays put and never tries to hop.
+    #[test]
+    fn with_no_room_it_never_hops() {
+        for (x, look, _) in walk(4, 300, 0, false) {
+            assert_eq!(x, 0);
+            assert!(!matches!(look.pose, Pose::Squash | Pose::Stretch));
+        }
+    }
+}
