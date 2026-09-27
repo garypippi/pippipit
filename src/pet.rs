@@ -5,8 +5,8 @@
 //! seconds costs one timer, not twenty frames. The choices it makes come from a
 //! seeded generator, so a given seed replays the same walk.
 //!
-//! Music is the one outside input: each beat makes it bounce, and it sways a column to
-//! one side on the strong ones. When the beats stop it goes back to idling.
+//! Music is the one outside input: a kick makes it bounce where it stands, a snare makes
+//! it step a column to one side. When the music stops it goes back to idling.
 
 use std::time::{Duration, Instant};
 
@@ -50,9 +50,9 @@ enum Act {
     Doze,
     /// Asleep until the night is over.
     Sleep,
-    /// Bouncing to a beat: squashed, then on a strong beat in the air a column over.
+    /// Bouncing to a kick: squashed, then on a strong kick in the air.
     Bounce { strong: bool, frame: u8 },
-    /// Standing between beats, eyes open, until the music has gone quiet a while.
+    /// Standing between hits, eyes open, until the music has gone quiet a while.
     Groove,
 }
 
@@ -68,7 +68,7 @@ const HIDDEN_WAIT: Duration = Duration::from_secs(5);
 /// under the shortest gap between beats, so each beat is seen whole.
 const BOUNCE_SQUASH: Duration = Duration::from_millis(90);
 const BOUNCE_AIR: Duration = Duration::from_millis(140);
-/// How long without a beat before it stops dancing.
+/// How long without a hit before it stops dancing.
 const GROOVE: Duration = Duration::from_secs(3);
 
 pub struct Pet {
@@ -129,14 +129,29 @@ impl Pet {
         self.next = now + HIDDEN_WAIT;
     }
 
-    /// Bounce to a beat, whatever it was doing: music wakes it even at night.
+    /// Bounce to a kick, whatever it was doing: music wakes it even at night.
     ///
     /// Returns whether the look changed, which is when a redraw is due.
-    pub fn beat(&mut self, now: Instant, strong: bool, room: u16) -> bool {
+    pub fn kick(&mut self, now: Instant, strong: bool, room: u16) -> bool {
         let before = (self.x, self.look());
         self.x = self.x.min(room);
         self.act = Act::Bounce { strong, frame: 0 };
         self.next = now + BOUNCE_SQUASH;
+        before != (self.x, self.look())
+    }
+
+    /// Step to a snare. A bounce under way carries on from the new column; anything
+    /// else gives way to standing in the groove.
+    ///
+    /// Returns whether the look or the position changed.
+    pub fn snare(&mut self, now: Instant, room: u16) -> bool {
+        let before = (self.x, self.look());
+        self.x = self.x.min(room);
+        self.sway(room);
+        if !matches!(self.act, Act::Bounce { .. }) {
+            self.act = Act::Groove;
+            self.next = now + GROOVE;
+        }
         before != (self.x, self.look())
     }
 
@@ -193,7 +208,6 @@ impl Pet {
                 strong: true,
                 frame: 0,
             } => {
-                self.sway(room);
                 self.act = Act::Bounce {
                     strong: true,
                     frame: 1,
@@ -406,47 +420,83 @@ mod tests {
         assert!(pet.x(5) <= 5);
     }
 
-    /// Beats a quarter of a second apart, as music would send them, then silence.
-    fn dance(pet: &mut Pet, start: Instant, beats: u32, room: u16) -> Instant {
+    /// Hits a quarter of a second apart, kick and snare by turns as a backbeat would
+    /// send them, then silence.
+    fn dance(pet: &mut Pet, start: Instant, hits: u32, room: u16) -> Instant {
         let mut now = start;
-        for i in 0..beats {
-            let beat_at = start + Duration::from_millis(250 * u64::from(i));
-            while pet.next() <= beat_at {
+        for i in 0..hits {
+            let hit_at = start + Duration::from_millis(250 * u64::from(i));
+            while pet.next() <= hit_at {
                 now = pet.next();
                 pet.step(now, room, false);
             }
-            now = beat_at;
-            pet.beat(now, i % 2 == 0, room);
+            now = hit_at;
+            match i % 4 {
+                0 => pet.kick(now, true, room),
+                2 => pet.kick(now, false, room),
+                _ => pet.snare(now, room),
+            };
         }
         now
     }
 
-    /// A beat squashes it at once, a strong one then lifts it a column over, and between
-    /// beats it stands with its eyes open.
+    /// A kick squashes it at once and a strong one then lifts it, all where it stands;
+    /// between hits it stands with its eyes open.
     #[test]
-    fn a_beat_bounces_it() {
+    fn a_kick_bounces_it_in_place() {
         let start = Instant::now();
         let mut pet = Pet::new(2, start);
         pet.x = 10;
-        assert!(pet.beat(start, true, 29));
+        assert!(pet.kick(start, true, 29));
         assert_eq!(pet.look().pose, Pose::Squash);
         assert_eq!(pet.next(), start + BOUNCE_SQUASH);
 
         pet.step(pet.next(), 29, false);
         assert_eq!(pet.look().pose, Pose::Stretch);
-        assert_eq!(pet.x(29).abs_diff(10), 1);
 
         pet.step(pet.next(), 29, false);
         assert_eq!(pet.look().pose, Pose::Normal);
         assert!(!pet.look().eyes_closed);
+        assert_eq!(pet.x(29), 10);
 
-        pet.beat(pet.next(), false, 29);
+        pet.kick(pet.next(), false, 29);
         pet.step(pet.next(), 29, false);
         assert_eq!(
             pet.look().pose,
             Pose::Normal,
-            "a weak beat does not lift it"
+            "a weak kick does not lift it"
         );
+    }
+
+    /// A snare moves it a column, whether it is standing or mid-bounce, and a bounce
+    /// goes on from there.
+    #[test]
+    fn a_snare_steps_it_aside() {
+        let start = Instant::now();
+        let mut pet = Pet::new(2, start);
+        pet.x = 10;
+        assert!(pet.snare(start, 29));
+        assert_eq!(pet.x(29).abs_diff(10), 1);
+        assert_eq!(pet.look().pose, Pose::Normal);
+        assert_eq!(pet.next(), start + GROOVE);
+
+        let x = pet.x(29);
+        pet.kick(start, true, 29);
+        pet.snare(start, 29);
+        assert_eq!(pet.x(29).abs_diff(x), 1);
+        assert_eq!(pet.look().pose, Pose::Squash, "still bouncing");
+    }
+
+    /// Against a wall, a snare turns it round instead of pushing it out.
+    #[test]
+    fn a_snare_at_a_wall_turns_it_round() {
+        let start = Instant::now();
+        let mut pet = Pet::new(2, start);
+        pet.x = 5;
+        pet.facing = Facing::Right;
+        pet.snare(start, 5);
+        assert_eq!(pet.x(5), 4);
+        assert_eq!(pet.look().facing, Facing::Left);
     }
 
     /// Dancing, it stays in the room, and some time after the last beat it idles again.
@@ -477,7 +527,7 @@ mod tests {
             pet.step(pet.next(), 29, true);
         }
         assert!(pet.look().asleep);
-        pet.beat(pet.next(), true, 29);
+        pet.kick(pet.next(), true, 29);
         assert!(!pet.look().asleep);
         for _ in 0..20 {
             pet.step(pet.next(), 29, true);

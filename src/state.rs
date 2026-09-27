@@ -15,7 +15,7 @@ use crate::event::Event;
 use crate::pet::Pet;
 use crate::sources::art::{ArtCommand, Placement};
 use crate::sources::audio::AudioCommand;
-use crate::sources::cava::CavaCommand;
+use crate::sources::cava::{Beat, CavaCommand};
 use crate::sources::hyprland::{HyprlandCommand, HyprlandSample};
 use crate::sources::load::LoadCommand;
 use crate::sources::media::MediaCommand;
@@ -157,7 +157,7 @@ impl AppState {
                 self.dirty = true;
             }
             Event::Pet => self.step_pet(Instant::now()),
-            Event::Beat(beat) => self.beat_pet(Instant::now(), beat.strong),
+            Event::Beat(beat) => self.beat_pet(Instant::now(), beat),
             Event::Quit => self.running = false,
             Event::Input(term_event) => self.on_input(term_event),
         }
@@ -178,15 +178,18 @@ impl AppState {
         self.dirty |= pet.step(now, room, night);
     }
 
-    /// Bounce the pet to a beat, if it is on screen.
-    fn beat_pet(&mut self, now: Instant, strong: bool) {
+    /// Let the pet dance to a hit in the music, if it is on screen.
+    fn beat_pet(&mut self, now: Instant, beat: Beat) {
         let (Some(pet), Some(area)) = (&mut self.pet, self.ui.hits.pet) else {
             return;
         };
         let room = area
             .width
             .saturating_sub(crate::ui::pet::width(self.config.theme.nerd_font));
-        self.dirty |= pet.beat(now, strong, room);
+        self.dirty |= match beat {
+            Beat::Kick { strong } => pet.kick(now, strong, room),
+            Beat::Snare => pet.snare(now, room),
+        };
     }
 
     /// When the pet's next step is due, if there is a pet.

@@ -8,6 +8,7 @@
 //! pet is on screen.
 
 use std::io::{BufRead, BufReader, Write};
+use std::ops::Range;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::thread::JoinHandle;
@@ -32,66 +33,99 @@ fn config() -> String {
     )
 }
 
-/// One beat. A strong one is loud in the bass as well as sudden.
+/// A hit in the music: a kick in the bass, or a snare (or a sung note's onset) in the mids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Beat {
-    pub strong: bool,
+pub enum Beat {
+    /// A strong one is loud as well as sudden.
+    Kick {
+        strong: bool,
+    },
+    Snare,
 }
 
-/// Tells beats apart from the bass merely being loud: a beat is a jump well above what
-/// the bass has been doing lately.
+/// Tells hits apart from a band merely being loud or busy: a hit is a rise from one
+/// frame to the next well above the band's usual rise. Measuring against the band's own
+/// usual rise, not a fixed level, keeps a quiet track and a loud one both dancing.
 #[derive(Debug)]
-pub struct Detector {
-    /// The bass, averaged over roughly the last second.
-    average: f32,
-    last: f32,
-    /// Frames since the last beat.
+struct Onset {
+    /// The bars the band is made of. With cava's 8 mono bars from 50 Hz to 10 kHz,
+    /// 0..2 is the kick (up to about 190 Hz) and 2..6 the snare and voices (to about 2.7 kHz).
+    bars: Range<usize>,
+    /// The band's level in the frame before; `None` before the first frame.
+    last: Option<f32>,
+    /// The band's rise from frame to frame, averaged over roughly the last second, a
+    /// fall counting as no rise.
+    usual: f32,
+    /// Frames since the last hit.
     since: u32,
 }
 
-/// How many bars count as bass.
-const BASS_BARS: usize = 2;
-/// How far above its average the bass has to jump.
-const RISE: f32 = 15.0;
-/// How far it has to jump from the frame before, so a slow swell is not a beat.
-const STEP: f32 = 10.0;
-/// The bass at or above this makes a strong beat.
-const STRONG: f32 = 70.0;
-/// Beats closer than this are one beat: 250 ms, faster than any tempo worth dancing to.
+/// How many times its usual rise a band has to rise.
+const RISE: f32 = 2.0;
+/// And by at least this much, so near-silence does not make its own tiny hits.
+const FLOOR: f32 = 3.0;
+/// A kick rising twice as far as it has to is a strong one.
+const STRONG: f32 = 2.0;
+/// Hits in one band closer than this are one hit: 250 ms, faster than any tempo worth
+/// dancing to.
 const GAP_FRAMES: u32 = FRAMERATE / 4;
+
+impl Onset {
+    fn new(bars: Range<usize>) -> Self {
+        Self {
+            bars,
+            last: None,
+            usual: 0.0,
+            // The first hit has no earlier one to be too close to.
+            since: GAP_FRAMES,
+        }
+    }
+
+    /// Take one frame and, if it is a hit, say how many times the needed rise it rose.
+    fn feed(&mut self, bars: &[u16]) -> Option<f32> {
+        let band = bars.get(self.bars.clone()).unwrap_or_default();
+        let level = band.iter().map(|&b| f32::from(b)).sum::<f32>() / band.len().max(1) as f32;
+        self.since = self.since.saturating_add(1);
+        let rise = (level - self.last.replace(level)?).max(0.0);
+        let needed = self.usual * RISE + FLOOR;
+        self.usual += (rise - self.usual) * 0.05;
+        if rise <= needed || self.since < GAP_FRAMES {
+            return None;
+        }
+        self.since = 0;
+        Some(rise / needed)
+    }
+}
+
+/// Turns frames of bars into hits, the bass and the mids each on their own.
+#[derive(Debug)]
+pub struct Detector {
+    bass: Onset,
+    mids: Onset,
+}
 
 impl Default for Detector {
     fn default() -> Self {
         Self {
-            average: 0.0,
-            last: 0.0,
-            // The first beat has no earlier one to be too close to.
-            since: GAP_FRAMES,
+            bass: Onset::new(0..2),
+            mids: Onset::new(2..6),
         }
     }
 }
 
 impl Detector {
-    /// Take one frame of bars, each 0..=100, and say whether it is a beat.
+    /// Take one frame of bars, each 0..=100, and say whether it is a hit. A kick and a
+    /// snare together are a kick: the bounce already shows the moment.
     pub fn feed(&mut self, bars: &[u16]) -> Option<Beat> {
-        let bass = bars
-            .iter()
-            .take(BASS_BARS)
-            .map(|&b| f32::from(b))
-            .sum::<f32>()
-            / BASS_BARS as f32;
-        self.since = self.since.saturating_add(1);
-        let beat =
-            bass > self.average + RISE && bass > self.last + STEP && self.since >= GAP_FRAMES;
-        self.average += (bass - self.average) * 0.1;
-        self.last = bass;
-        if !beat {
-            return None;
+        let kick = self.bass.feed(bars);
+        let snare = self.mids.feed(bars);
+        match (kick, snare) {
+            (Some(times), _) => Some(Beat::Kick {
+                strong: times >= STRONG,
+            }),
+            (None, Some(_)) => Some(Beat::Snare),
+            (None, None) => None,
         }
-        self.since = 0;
-        Some(Beat {
-            strong: bass >= STRONG,
-        })
     }
 }
 
@@ -238,17 +272,25 @@ fn end(running: Option<Running>) {
 mod tests {
     use super::*;
 
-    /// Feeds `bass` as the first bars of a frame, one frame each, and says where beats fell.
-    fn beats(bass: &[u16]) -> Vec<(usize, Beat)> {
+    /// Feeds one frame per pair, the bass and the mids each set across their bars, and
+    /// says where hits fell. A quiet frame goes first, for the first pair to rise from.
+    fn hits(frames: &[(u16, u16)]) -> Vec<(usize, Beat)> {
         let mut detector = Detector::default();
-        bass.iter()
+        detector.feed(&[5; 8]);
+        frames
+            .iter()
             .enumerate()
-            .filter_map(|(i, &b)| {
+            .filter_map(|(i, &(bass, mids))| {
                 detector
-                    .feed(&[b, b, 5, 5, 5, 5, 5, 5])
+                    .feed(&[bass, bass, mids, mids, mids, mids, 5, 5])
                     .map(|beat| (i, beat))
             })
             .collect()
+    }
+
+    /// Frames with the mids held quiet.
+    fn bass_only(bass: &[u16]) -> Vec<(u16, u16)> {
+        bass.iter().map(|&b| (b, 5)).collect()
     }
 
     #[test]
@@ -258,40 +300,83 @@ mod tests {
         assert_eq!(parse_frame("3;x;4;"), vec![3, 4]);
     }
 
-    /// A kick every half second over a quiet bed is one beat each.
+    /// A kick every half second over a quiet bed is one hit each.
     #[test]
-    fn kicks_are_beats() {
+    fn kicks_are_hits() {
         let mut bass = Vec::new();
         for _ in 0..8 {
             bass.extend([80, 50, 20, 10, 10, 10, 10, 10, 10, 10]);
         }
-        let found = beats(&bass);
+        let found = hits(&bass_only(&bass));
         assert_eq!(found.len(), 8, "{found:?}");
         assert!(found.iter().all(|&(i, _)| i % 10 == 0));
-        assert!(found.iter().all(|(_, beat)| beat.strong));
+        assert!(
+            found
+                .iter()
+                .all(|(_, beat)| *beat == Beat::Kick { strong: true })
+        );
     }
 
-    /// A soft kick is a beat all the same, just not a strong one.
+    /// A kick that only just clears the bar is a kick all the same, just not a strong one.
     #[test]
-    fn a_soft_kick_is_a_weak_beat() {
-        let found = beats(&[5, 5, 5, 40, 5, 5]);
-        assert_eq!(found, vec![(3, Beat { strong: false })]);
+    fn a_soft_kick_is_a_weak_one() {
+        let found = hits(&bass_only(&[5, 5, 5, 9, 5, 5]));
+        assert_eq!(found, vec![(3, Beat::Kick { strong: false })]);
     }
 
-    /// Loud but steady bass, or a slow swell, is not a beat.
+    /// Loud but steady bass, or a slow swell, is not a hit.
     #[test]
-    fn steady_or_swelling_bass_is_not_a_beat() {
-        let steady = [90u16; 60];
-        assert!(beats(&steady).len() <= 1, "only its onset, if that");
-        let swell: Vec<u16> = (0..100).step_by(5).collect();
-        assert!(beats(&swell).is_empty());
+    fn steady_or_swelling_bass_is_not_a_hit() {
+        assert!(
+            hits(&bass_only(&[90; 60])).len() <= 1,
+            "only its onset, if that"
+        );
+        let swell: Vec<u16> = (0..100).step_by(2).collect();
+        assert!(hits(&bass_only(&swell)).is_empty());
+    }
+
+    /// Mids that wiggle all the time, as a busy mix does, stop counting as hits once
+    /// the wiggle is what they usually do.
+    #[test]
+    fn a_band_that_is_always_busy_settles() {
+        let frames: Vec<(u16, u16)> = (0..200)
+            .map(|i| (5, if i % 2 == 0 { 20 } else { 28 }))
+            .collect();
+        let found = hits(&frames);
+        assert!(found.iter().all(|&(i, _)| i < 40), "{found:?}");
     }
 
     /// Two jumps closer together than the gap count once.
     #[test]
-    fn jumps_within_the_gap_are_one_beat() {
-        let found = beats(&[5, 60, 5, 80, 5, 5]);
+    fn jumps_within_the_gap_are_one_hit() {
+        let found = hits(&bass_only(&[5, 60, 5, 80, 5, 5]));
         assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    /// Kick on one and three, snare on two and four: each lands as what it is.
+    #[test]
+    fn kicks_and_snares_are_told_apart() {
+        let mut frames = Vec::new();
+        for _ in 0..4 {
+            frames.extend([(80, 5), (40, 5), (10, 5), (10, 5), (10, 5)]);
+            frames.extend([(10, 70), (10, 40), (10, 10), (10, 10), (10, 10)]);
+        }
+        let found = hits(&frames);
+        assert_eq!(found.len(), 8, "{found:?}");
+        for (i, beat) in found {
+            match i % 10 {
+                0 => assert!(matches!(beat, Beat::Kick { .. }), "{i}: {beat:?}"),
+                5 => assert_eq!(beat, Beat::Snare, "{i}"),
+                _ => panic!("a hit off the beat at {i}: {beat:?}"),
+            }
+        }
+    }
+
+    /// A kick and a snare in the same frame are a kick.
+    #[test]
+    fn a_kick_and_a_snare_at_once_are_a_kick() {
+        let found = hits(&[(5, 5), (80, 80)]);
+        assert_eq!(found, vec![(1, Beat::Kick { strong: true })]);
     }
 
     /// A stand-in for cava: prints a kick twice a second until killed, ignoring its config.
